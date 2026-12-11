@@ -181,3 +181,19 @@ All tiers fall back gracefully: Ollama → Gemini → friendly error message.
 - **Chrome** — Fully supported (recommended)
 - **Safari** — Speech synthesis supported, speech recognition may vary
 - **Firefox** — Limited; no `SpeechRecognition` API
+
+
+---
+
+## Validation and engineering roadmap
+
+Document microphone and AppleScript permissions, action confirmation, and failure cases for system automation.
+
+The items below are planned improvements, **not completed or verified results**.
+
+- [ ] Test setup in a clean environment and document exact run commands.
+- [ ] Add automated tests for core behavior and common errors.
+- [ ] Document dataset/source provenance and representative sample output.
+- [ ] Publish reproducible evaluation metrics or explain why they are not applicable.
+- [ ] Add a screenshot or demo and document limitations.
+- [ ] Keep secrets and generated artifacts out of version control.
