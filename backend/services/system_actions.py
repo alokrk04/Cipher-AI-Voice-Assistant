@@ -1,8 +1,18 @@
 import asyncio
-import shlex
+import datetime
 import os
 import platform
-import datetime
+
+from services.action_policy import validate_terminal_command
+
+
+async def _communicate(proc: asyncio.subprocess.Process, timeout: int) -> tuple[bytes, bytes]:
+    try:
+        return await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise
 
 
 async def _run_osascript(script: str) -> str:
@@ -12,30 +22,67 @@ async def _run_osascript(script: str) -> str:
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
-    except asyncio.TimeoutError:
-        proc.kill()
-        raise RuntimeError("AppleScript timed out")
+        stdout, stderr = await _communicate(proc, timeout=15)
+    except asyncio.TimeoutError as exc:
+        raise RuntimeError("AppleScript timed out") from exc
     if proc.returncode != 0:
-        raise RuntimeError(f"AppleScript error: {stderr.decode().strip()}")
-    return stdout.decode().strip()
+        raise RuntimeError(f"AppleScript error: {stderr.decode(errors='replace').strip()}")
+    return stdout.decode(errors="replace").strip()
+
+
+async def _run_osascript_with_args(script_lines: list[str], *args: str) -> str:
+    argv: list[str] = ["osascript"]
+    for line in script_lines:
+        argv.extend(["-e", line])
+    if args:
+        argv.append("--")
+        argv.extend(args)
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await _communicate(proc, timeout=15)
+    except asyncio.TimeoutError as exc:
+        raise RuntimeError("AppleScript timed out") from exc
+    if proc.returncode != 0:
+        raise RuntimeError(f"AppleScript error: {stderr.decode(errors='replace').strip()}")
+    return stdout.decode(errors="replace").strip()
+
+
+async def _run_exec(argv: list[str], timeout: int = 60) -> dict:
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await _communicate(proc, timeout=timeout)
+    except asyncio.TimeoutError:
+        return {"success": False, "stdout": "", "stderr": "Command timed out"}
+    return {
+        "success": proc.returncode == 0,
+        "stdout": stdout.decode(errors="replace").strip(),
+        "stderr": stderr.decode(errors="replace").strip(),
+    }
 
 
 async def _run_terminal(cmd: str, timeout: int = 60) -> dict:
+    """Run a trusted, internally constructed shell command."""
     proc = await asyncio.create_subprocess_exec(
         "zsh", "-c", cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        stdout, stderr = await _communicate(proc, timeout=timeout)
     except asyncio.TimeoutError:
-        proc.kill()
         return {"success": False, "stdout": "", "stderr": "Command timed out"}
     return {
         "success": proc.returncode == 0,
-        "stdout": stdout.decode().strip(),
-        "stderr": stderr.decode().strip(),
+        "stdout": stdout.decode(errors="replace").strip(),
+        "stderr": stderr.decode(errors="replace").strip(),
     }
 
 
@@ -46,13 +93,12 @@ async def _run_binary(*args: str, timeout: int = 15) -> str:
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
-        raise RuntimeError(f"Command timed out: {' '.join(args[:2])}")
+        stdout, stderr = await _communicate(proc, timeout=timeout)
+    except asyncio.TimeoutError as exc:
+        raise RuntimeError(f"Command timed out: {' '.join(args[:2])}") from exc
     if proc.returncode != 0:
-        raise RuntimeError(stderr.decode().strip())
-    return stdout.decode().strip()
+        raise RuntimeError(stderr.decode(errors="replace").strip())
+    return stdout.decode(errors="replace").strip()
 
 
 async def run_applescript(script: str) -> str:
@@ -60,13 +106,19 @@ async def run_applescript(script: str) -> str:
 
 
 async def execute_terminal(command: str) -> dict:
-    return await _run_terminal(command)
+    argv = validate_terminal_command(command)
+    return await _run_exec(argv)
 
 
 async def open_app(app_name: str) -> str:
-    escaped = shlex.quote(app_name)
+    app_name = app_name.strip()
+    if not app_name or app_name.startswith("-"):
+        raise RuntimeError("Invalid application name")
     try:
-        await _run_osascript(f'tell app {escaped} to activate')
+        await _run_osascript_with_args(
+            ["on run argv", "tell application (item 1 of argv) to activate", "end run"],
+            app_name,
+        )
     except RuntimeError:
         await _run_binary("open", "-a", app_name)
     return f"Opened {app_name}."
@@ -80,17 +132,14 @@ async def get_active_app() -> str:
 
 
 async def quit_app(app_name: str) -> str:
-    escaped = shlex.quote(app_name)
     try:
-        await _run_osascript(f'tell app {escaped} to quit')
+        await _run_osascript_with_args(
+            ["on run argv", "tell application (item 1 of argv) to quit", "end run"],
+            app_name,
+        )
         return f"Closed {app_name}."
     except RuntimeError:
         return f"Could not close {app_name}."
-
-
-async def minimize_all_windows() -> str:
-    await _run_osascript('tell app "System Events" to keystroke "m" using command down')
-    return "Minimized all windows."
 
 
 async def show_desktop() -> str:
@@ -104,26 +153,34 @@ async def take_screenshot() -> str:
         await _run_binary("screencapture", "-x", path)
         return f"Screenshot saved to {path}"
     except RuntimeError:
-        return "Failed to take screenshot."
+        return "Failed to take screenshot. Check Screen Recording permission for your terminal."
 
 
 async def get_system_info() -> dict:
-    mem_result = await _run_binary("sysctl", "-n", "hw.memsize")
+    mem_result, load_result, uptime_result, disk_result = await asyncio.gather(
+        _run_binary("sysctl", "-n", "hw.memsize"),
+        _run_binary("sysctl", "-n", "vm.loadavg"),
+        _run_terminal("uptime"),
+        _run_terminal("df -h /"),
+    )
     mem_bytes = int(mem_result.strip()) if mem_result.strip().isdigit() else 0
-    load_result = await _run_binary("sysctl", "-n", "vm.loadavg")
-    uptime_result = await _run_terminal("uptime")
-    disk_result = await _run_terminal("df -h /")
+
     disk_line = disk_result["stdout"].split("\n")[-1] if disk_result["stdout"] else ""
     disk_parts = disk_line.split()
-    disk_used = disk_parts[4] if len(disk_parts) >= 5 else "?"
+    if len(disk_parts) >= 5:
+        disk_used = f"{disk_parts[2]} used ({disk_parts[4]})"
+    else:
+        disk_used = "?"
+
     cpu = "?"
     try:
         cpu_result = await _run_terminal("ps -A -o %cpu")
         lines = cpu_result["stdout"].split("\n")[1:]
-        vals = [float(l.strip()) for l in lines if l.strip().replace(".", "").isdigit()]
-        cpu = f"{sum(vals) / len(vals):.1f}%" if vals else "?"
+        vals = [float(line.strip()) for line in lines if line.strip().replace(".", "", 1).isdigit()]
+        cpu = f"{sum(vals):.1f}% total" if vals else "?"
     except Exception:
         pass
+
     return {
         "hostname": platform.node(),
         "os": f"{platform.system()} {platform.release()}",
@@ -136,45 +193,31 @@ async def get_system_info() -> dict:
 
 
 async def find_files(query: str, limit: int = 10) -> list[dict]:
-    try:
-        result = await _run_binary("mdfind", "-name", query, "-limit", str(limit))
-        files = []
-        for path in result.strip().split("\n"):
-            if path:
-                name = path.split("/")[-1]
-                files.append({"name": name, "path": path})
-        return files
-    except RuntimeError:
+    query = query.strip()
+    if not query:
         return []
-
-
-async def dispatch(action: str, params: dict | None = None) -> str:
-    params = params or {}
-    handlers = {
-        "open_app": lambda: open_app(params.get("name", "")),
-        "quit_app": lambda: quit_app(params.get("name", "")),
-        "get_active_app": lambda: get_active_app(),
-        "execute_terminal": lambda: execute_terminal(params.get("command", "")),
-        "minimize_all_windows": lambda: minimize_all_windows(),
-        "show_desktop": lambda: show_desktop(),
-        "take_screenshot": lambda: take_screenshot(),
-        "get_clipboard": lambda: _run_binary("pbpaste"),
-        "set_clipboard": lambda: _run_terminal(f"printf '%s' {shlex.quote(params.get('text', ''))} | pbcopy"),
-        "find_files": lambda: _find_files_text(params.get("query", "")),
-        "run_applescript": lambda: run_applescript(params.get("script", "")),
-    }
-    handler = handlers.get(action)
-    if handler is None:
-        return f"Unknown action: {action}"
+    proc = await asyncio.create_subprocess_exec(
+        "mdfind", "-name", query,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    files: list[dict] = []
     try:
-        result = await handler()
-        if isinstance(result, dict):
-            if result.get("success") is False:
-                return f"Command failed: {result.get('stderr', '')}"
-            return result.get("stdout", str(result))
-        return str(result)
-    except Exception as e:
-        return f"Action '{action}' failed: {e}"
+        while len(files) < limit:
+            try:
+                line = await asyncio.wait_for(proc.stdout.readline(), timeout=10)
+            except asyncio.TimeoutError:
+                break
+            if not line:
+                break
+            path = line.decode(errors="replace").strip()
+            if path:
+                files.append({"name": path.split("/")[-1], "path": path})
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    return files
 
 
 async def _find_files_text(query: str) -> str:

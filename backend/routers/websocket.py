@@ -1,73 +1,156 @@
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from services.task_planning import process_intent
-from models import WSMessage
 import json
+import logging
+import re
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from pydantic import ValidationError
+
+from config import CORS_ORIGINS, MAX_MESSAGE_LENGTH
+from models import WSMessage
+from services.action_policy import PendingAction
+from services.task_planning import execute_pending_action, process_intent
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
 
+def chunk_response(text: str, max_length: int = 120) -> list[str]:
+    text = text.strip()
+    if not text:
+        return []
+
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    chunks: list[str] = []
+    buffer = ""
+
+    for sentence in sentences:
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        while len(sentence) > max_length:
+            split_at = sentence.rfind(" ", 0, max_length)
+            if split_at <= 0:
+                split_at = max_length
+            if buffer:
+                chunks.append(buffer)
+                buffer = ""
+            chunks.append(sentence[:split_at].strip())
+            sentence = sentence[split_at:].strip()
+        if not sentence:
+            continue
+        candidate = f"{buffer} {sentence}".strip() if buffer else sentence
+        if len(candidate) > max_length and buffer:
+            chunks.append(buffer)
+            buffer = sentence
+        else:
+            buffer = candidate
+
+    if buffer:
+        chunks.append(buffer)
+    return [chunk for chunk in chunks if chunk]
+
+
+async def _send_response(websocket: WebSocket, response: str) -> None:
+    for chunk in chunk_response(response):
+        await websocket.send_json({
+            "type": "fragment",
+            "text": chunk,
+            "state": "speaking",
+        })
+    await websocket.send_json({
+        "type": "response",
+        "text": response,
+        "state": "speaking",
+    })
+    await websocket.send_json({"type": "state", "state": "idle"})
+
+
 @router.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
+    origin = websocket.headers.get("origin")
+    if origin and origin not in CORS_ORIGINS:
+        await websocket.close(code=1008, reason="Origin not allowed")
+        return
+
     await websocket.accept()
+    pending: PendingAction | None = None
+
     try:
         while True:
             raw = await websocket.receive_text()
+            if len(raw) > MAX_MESSAGE_LENGTH * 4:
+                await websocket.send_json({"type": "error", "text": "Message is too large."})
+                continue
 
             try:
                 data = json.loads(raw)
-                msg = WSMessage(**data)
-            except (json.JSONDecodeError, ValueError) as e:
-                await websocket.send_json({
-                    "type": "error",
-                    "text": f"Invalid message format: {e}",
-                })
+                if not isinstance(data, dict):
+                    raise ValueError("Message must be a JSON object")
+                message = WSMessage.model_validate(data)
+            except (json.JSONDecodeError, ValueError, ValidationError):
+                await websocket.send_json({"type": "error", "text": "Invalid message format."})
                 continue
 
-            if msg.type != "transcript":
-                continue
-
-            text = (msg.text or "").strip()
-            if not text:
-                continue
-
-            await websocket.send_json({"type": "state", "state": "thinking"})
-
-            try:
-                response = await process_intent(text)
-            except Exception as e:
-                await websocket.send_json({"type": "error", "text": str(e)})
+            if message.type == "cancel":
+                if pending is not None and message.id == pending.id:
+                    pending = None
+                await websocket.send_json({"type": "cancelled", "text": "Action cancelled."})
                 await websocket.send_json({"type": "state", "state": "idle"})
                 continue
 
-            words = response.split()
-            buffer = ""
-            for word in words:
-                buffer += word + " "
-                if len(buffer) >= 80 or word in {".", "!", "?", ":", ";"}:
-                    await websocket.send_json({
-                        "type": "fragment",
-                        "text": buffer.strip(),
-                        "state": "speaking",
-                    })
-                    buffer = ""
-            if buffer.strip():
-                await websocket.send_json({
-                    "type": "fragment",
-                    "text": buffer.strip(),
-                    "state": "speaking",
-                })
+            if message.type == "confirm":
+                if pending is None or message.id != pending.id:
+                    await websocket.send_json({"type": "error", "text": "No matching action to confirm."})
+                    continue
+                if pending.is_expired():
+                    pending = None
+                    await websocket.send_json({"type": "error", "text": "That confirmation expired."})
+                    await websocket.send_json({"type": "state", "state": "idle"})
+                    continue
+                action = pending
+                pending = None
+                await websocket.send_json({"type": "state", "state": "thinking"})
+                response = await execute_pending_action(action)
+                await _send_response(websocket, response)
+                continue
 
-            await websocket.send_json({
-                "type": "response",
-                "text": response,
-                "state": "speaking",
-            })
-            await websocket.send_json({"type": "state", "state": "idle"})
+            text = (message.text or "").strip()
+            if not text:
+                continue
+            if len(text) > MAX_MESSAGE_LENGTH:
+                await websocket.send_json({"type": "error", "text": "Message is too long."})
+                continue
+
+            pending = None
+            await websocket.send_json({"type": "state", "state": "thinking"})
+
+            try:
+                result = await process_intent(text)
+            except Exception:
+                logger.exception("Unhandled intent processing error")
+                await websocket.send_json({"type": "error", "text": "Internal error. Please try again."})
+                await websocket.send_json({"type": "state", "state": "idle"})
+                continue
+
+            if isinstance(result, PendingAction):
+                pending = result
+                await websocket.send_json({
+                    "type": "confirmation",
+                    "id": result.id,
+                    "action": result.action,
+                    "text": result.description,
+                })
+                await websocket.send_json({"type": "state", "state": "idle"})
+                continue
+
+            await _send_response(websocket, result)
 
     except WebSocketDisconnect:
         pass
-    except Exception as e:
+    except Exception:
+        logger.exception("WebSocket connection failed")
         try:
-            await websocket.send_json({"type": "error", "text": f"Internal error: {str(e)}"})
+            await websocket.send_json({"type": "error", "text": "Connection error."})
         except Exception:
             pass

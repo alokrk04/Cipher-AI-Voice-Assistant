@@ -1,127 +1,211 @@
+import re
+import shutil
 import subprocess
-import plistlib
+
+from services.applescript_utils import applescript_quote
+
+_RECORD_SEPARATOR = "\x1e"
+_FIELD_SEPARATOR = "\x1f"
 
 
-def _run(cmd: list[str]) -> str:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.strip()
+class CommandError(RuntimeError):
+    pass
 
 
-def _osascript(script: str) -> str:
-    result = subprocess.run(
-        ["osascript", "-e", script],
-        capture_output=True, text=True, timeout=10,
-    )
+def _run(cmd: list[str], timeout: int = 10) -> str:
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CommandError(str(exc)) from exc
     if result.returncode != 0:
-        return f"Error: {result.stderr.strip()}"
+        raise CommandError(result.stderr.strip() or f"Command failed: {cmd[0]}")
     return result.stdout.strip()
 
 
-def battery_status() -> dict:
-    raw = _run(["pmset", "-g", "batt"])
-    lines = raw.split("\n")
-    info = {"charging": False, "percent": 0, "remaining": "unknown"}
-    for line in lines:
-        if "InternalBattery" in line or "AppleInternalBattery" in line:
-            parts = line.split("\t")[-1] if "\t" in line else line
-            if ";" in parts:
-                stats = parts.split(";")
-                if len(stats) >= 2:
-                    pct = stats[0].strip().replace("%", "")
-                    try:
-                        info["percent"] = int(pct)
-                    except ValueError:
-                        pass
-                    info["charging"] = "charging" in parts.lower() or "AC" in parts
-                    if ";" in parts:
-                        remaining_part = parts.split(";")[-1].strip()
-                        if remaining_part and "no estimate" not in remaining_part.lower():
-                            info["remaining"] = remaining_part
+def _osascript(script: str, timeout: int = 10) -> str:
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CommandError(str(exc)) from exc
+    if result.returncode != 0:
+        raise CommandError(result.stderr.strip() or "AppleScript failed")
+    return result.stdout.strip()
+
+
+def _parse_battery(raw: str) -> dict:
+    info = {"present": False, "charging": False, "percent": None, "remaining": "unknown"}
+    for line in raw.split("\n"):
+        if "InternalBattery" not in line and "AppleInternalBattery" not in line:
+            continue
+        info["present"] = True
+        parts = line.split("\t")[-1] if "\t" in line else line
+        percent_match = re.search(r"(\d+)%", parts)
+        if percent_match:
+            info["percent"] = int(percent_match.group(1))
+
+        lower = parts.lower()
+        info["charging"] = bool(
+            re.search(r"\bcharging\b", lower) or "ac attached" in lower
+        )
+        remaining_match = re.search(r"(\d+:\d+)\s+remaining", parts, re.IGNORECASE)
+        if remaining_match:
+            info["remaining"] = remaining_match.group(1)
     return info
 
 
-def wifi_status() -> dict:
-    raw = _run(["/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport", "-I"])
-    info = {"ssid": "Unknown", "signal": 0, "connected": False}
+def battery_status() -> dict:
+    try:
+        raw = _run(["pmset", "-g", "batt"])
+    except CommandError:
+        return {"present": False, "charging": False, "percent": None, "remaining": "unknown"}
+    return _parse_battery(raw)
+
+
+def _wifi_device() -> str | None:
+    try:
+        raw = _run(["networksetup", "-listallhardwareports"])
+    except CommandError:
+        return None
+    lines = raw.split("\n")
+    for index, line in enumerate(lines):
+        if line.strip() == "Hardware Port: Wi-Fi" and index + 1 < len(lines):
+            device_line = lines[index + 1]
+            if ":" in device_line:
+                return device_line.split(":", 1)[1].strip()
+    return None
+
+
+def _parse_wifi_summary(raw: str) -> dict:
+    info = {"ssid": None, "signal": None, "connected": False}
     for line in raw.split("\n"):
-        line = line.strip()
-        if "SSID:" in line and "BSSID" not in line:
-            info["ssid"] = line.split("SSID:")[-1].strip()
-            info["connected"] = True
-        if "agrCtlRSSI:" in line:
+        stripped = line.strip()
+        if stripped.startswith("SSID :"):
+            value = stripped.split(":", 1)[1].strip()
+            if value:
+                info["ssid"] = value
+                info["connected"] = True
+        elif stripped.startswith("RSSI :"):
             try:
-                info["signal"] = int(line.split("agrCtlRSSI:")[-1].strip())
+                info["signal"] = int(stripped.split(":", 1)[1].strip())
             except ValueError:
                 pass
     return info
 
 
+def wifi_status() -> dict:
+    info = {"ssid": None, "signal": None, "connected": False}
+    device = _wifi_device()
+    if device:
+        try:
+            info.update(_parse_wifi_summary(_run(["ipconfig", "getsummary", device])))
+        except CommandError:
+            pass
+
+    if not info["connected"]:
+        try:
+            profile = _run(["system_profiler", "SPAirPortDataType"])
+            if "Status: Connected" in profile:
+                info["connected"] = True
+                ssid_match = re.search(
+                    r"Current Network Information:\s*\n\s*(.+?):", profile
+                )
+                if ssid_match:
+                    info["ssid"] = ssid_match.group(1).strip()
+                signal_match = re.search(r"Signal / Noise:\s*(-?\d+)\s*dBm", profile)
+                if signal_match:
+                    info["signal"] = int(signal_match.group(1))
+        except CommandError:
+            pass
+    return info
+
+
 def system_load() -> dict:
-    uptime_raw = _run(["uptime"])
-    load_raw = _run(["sysctl", "-n", "vm.loadavg"])
-    memory_raw = _run(["vm_stat"])
-    disk_raw = _run(["df", "-h", "/"])
+    try:
+        uptime_raw = _run(["uptime"])
+    except CommandError:
+        uptime_raw = ""
+    try:
+        load_raw = _run(["sysctl", "-n", "vm.loadavg"])
+    except CommandError:
+        load_raw = ""
+    try:
+        disk_raw = _run(["df", "-h", "/"])
+    except CommandError:
+        disk_raw = ""
     return {
         "uptime": uptime_raw,
         "load": load_raw,
-        "memory": memory_raw[:200],
         "disk": disk_raw,
     }
 
 
 def get_frontmost_app() -> str:
-    return _osascript('tell app "System Events" to get name of first process whose frontmost is true')
-
-
-def get_volume() -> int:
-    raw = _osascript("output volume of (get volume settings)")
     try:
-        return int(raw)
-    except ValueError:
-        return 50
+        return _osascript('tell app "System Events" to get name of first process whose frontmost is true')
+    except CommandError:
+        return "Unknown"
+
+
+def get_volume() -> int | None:
+    try:
+        return int(_osascript("output volume of (get volume settings)"))
+    except (CommandError, ValueError):
+        return None
 
 
 def set_volume(level: int) -> str:
     level = max(0, min(100, level))
-    return _osascript(f"set volume output volume {level}")
+    _osascript(f"set volume output volume {level}")
+    return f"Volume set to {level}%"
 
 
-def get_brightness() -> float:
-    raw = _run(["brightness", "-l"])
+def get_brightness() -> float | None:
+    cli = shutil.which("brightness")
+    if not cli:
+        return None
+    try:
+        raw = _run([cli, "-l"])
+    except CommandError:
+        return None
     for line in raw.split("\n"):
         if "brightness" in line.lower():
             try:
                 return float(line.split()[-1])
             except (ValueError, IndexError):
                 pass
-    return 0.5
+    return None
 
 
 def set_brightness(level: float) -> str:
+    cli = shutil.which("brightness")
+    if not cli:
+        raise RuntimeError(
+            "The optional 'brightness' command is not installed. Install it with: brew install brightness"
+        )
     level = max(0.0, min(1.0, level))
-    _run(["brightness", str(level)])
+    _run([cli, str(level)])
     return f"Brightness set to {int(level * 100)}%"
 
 
 def lock_screen() -> str:
-    # Modern macOS (Ventura+): simulate Control+Cmd+Q to trigger lock screen
-    result = _osascript('tell app "System Events" to keystroke "q" using {control down, command down}')
-    if not result or "error" not in result.lower():
+    try:
+        _osascript('tell app "System Events" to keystroke "q" using {control down, command down}')
         return "Screen locked."
-    # Fallback: try the older CGSession method
-    legacy = "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession"
-    alt = "/System/Library/CoreServices/RemoteManagement/AppleVNCServer.bundle/Contents/Support/lock"
-    for path in [legacy, alt]:
-        try:
-            subprocess.run([path, "-suspend"], capture_output=True, timeout=5)
-            return "Screen locked."
-        except Exception:
-            continue
-    return "Could not lock screen. Try using the keyboard shortcut Control+Cmd+Q."
+    except CommandError:
+        return "Could not lock the screen. Use Control-Command-Q and check Accessibility permission."
 
 
 def sleep() -> str:
-    _run(["pmset", "sleepnow"])
-    return "System going to sleep."
+    try:
+        _run(["pmset", "sleepnow"])
+        return "System going to sleep."
+    except CommandError:
+        return "Could not put the system to sleep."
 
 
 def empty_trash() -> str:
@@ -130,11 +214,14 @@ def empty_trash() -> str:
 
 
 def get_clipboard() -> str:
-    return _run(["pbpaste"])
+    try:
+        return _run(["pbpaste"])
+    except CommandError:
+        return ""
 
 
 def set_clipboard(text: str) -> str:
-    p = subprocess.run(["pbcopy"], input=text.encode(), timeout=5)
+    subprocess.run(["pbcopy"], input=text.encode(), timeout=5, check=False)
     return "Copied to clipboard."
 
 
@@ -142,13 +229,15 @@ def get_reminders() -> list[dict]:
     script = """
     tell app "Reminders"
         set output to ""
+        set recSep to ASCII character 30
+        set fieldSep to ASCII character 31
         try
             set allLists to every list
             repeat with lst in allLists
                 set reminderItems to every reminder in lst
                 repeat with r in reminderItems
                     if completed of r is false then
-                        set output to output & (name of lst) & "||" & (name of r) & "\\n"
+                        set output to output & (name of lst) & fieldSep & (name of r) & recSep
                     end if
                 end repeat
             end repeat
@@ -158,18 +247,19 @@ def get_reminders() -> list[dict]:
     """
     raw = _osascript(script)
     items = []
-    for line in raw.strip().split("\n"):
-        if "||" in line:
-            parts = line.split("||", 1)
-            items.append({"list": parts[0], "title": parts[1]})
+    for record in raw.split(_RECORD_SEPARATOR):
+        if _FIELD_SEPARATOR not in record:
+            continue
+        list_name, title = record.split(_FIELD_SEPARATOR, 1)
+        items.append({"list": list_name, "title": title})
     return items
 
 
 def create_reminder(title: str, list_name: str = "Reminders") -> str:
     script = f"""
     tell app "Reminders"
-        tell list "{list_name}"
-            make new reminder with properties {{name:"{title}"}}
+        tell list {applescript_quote(list_name)}
+            make new reminder with properties {{name:{applescript_quote(title)}}}
         end tell
     end tell
     """
@@ -180,32 +270,32 @@ def get_contacts(query: str = "") -> list[dict]:
     script = """
     tell app "Contacts"
         set output to ""
+        set recSep to ASCII character 30
+        set fieldSep to ASCII character 31
         try
             set people to every person
             repeat with p in people
-                set name to name of p
-                set phones to ""
-                set emails to ""
-                try
-                    set phones to phone of p
-                end try
-                try
-                    set emails to email of p
-                end try
-                set output to output & name & "||" & phones & "||" & emails & "\\n"
+                set phoneText to ""
+                repeat with ph in phones of p
+                    set phoneText to phoneText & (value of ph) & ", "
+                end repeat
+                set emailText to ""
+                repeat with em in emails of p
+                    set emailText to emailText & (value of em) & ", "
+                end repeat
+                set output to output & (name of p) & fieldSep & phoneText & fieldSep & emailText & recSep
             end repeat
         end try
         return output
     end tell
     """
-    raw = _osascript(script)
+    raw = _osascript(script, timeout=15)
     contacts = []
-    for line in raw.strip().split("\n"):
-        if "||" in line:
-            parts = line.split("||", 2)
-            name = parts[0]
-            phones = parts[1] if len(parts) > 1 else ""
-            emails = parts[2] if len(parts) > 2 else ""
-            if not query or query.lower() in name.lower() or query.lower() in emails.lower():
-                contacts.append({"name": name, "phone": phones, "email": emails})
+    for record in raw.split(_RECORD_SEPARATOR):
+        parts = record.split(_FIELD_SEPARATOR)
+        if len(parts) < 3:
+            continue
+        name, phones, emails = parts[0], parts[1], parts[2]
+        if not query or query.lower() in name.lower() or query.lower() in emails.lower():
+            contacts.append({"name": name, "phone": phones, "email": emails})
     return contacts

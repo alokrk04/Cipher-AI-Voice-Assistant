@@ -2,12 +2,13 @@
 # CIPHER — macOS AI Assistant Launcher
 # Usage: ./cipher [start|stop|restart|status|install|uninstall]
 
-set -e
+set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 BACKEND_DIR="$DIR/backend"
 FRONTEND_DIR="$DIR/frontend"
-VENV_DIR="$BACKEND_DIR/.venv"
+VENV_PY="$BACKEND_DIR/.venv/bin/python3"
+VITE_BIN="$FRONTEND_DIR/node_modules/.bin/vite"
 LOG_DIR="$DIR/logs"
 PID_FILE="$DIR/.cipher.pid"
 PLIST_LABEL="com.cipher.assistant"
@@ -16,90 +17,190 @@ PLIST_PATH="$HOME/Library/LaunchAgents/$PLIST_LABEL.plist"
 mkdir -p "$LOG_DIR"
 
 check_deps() {
-    if [ ! -f "$VENV_DIR/bin/python3" ]; then
+    if [ ! -x "$VENV_PY" ]; then
         echo "❌ Virtual environment not found. Run: cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt"
         exit 1
     fi
-    if [ ! -d "$FRONTEND_DIR/node_modules" ]; then
+    if [ ! -x "$VITE_BIN" ]; then
         echo "❌ Frontend dependencies not installed. Run: cd frontend && npm install"
         exit 1
     fi
 }
 
-start() {
-    if [ -f "$PID_FILE" ]; then
-        OLD_PID=$(cat "$PID_FILE")
-        if kill -0 "$OLD_PID" 2>/dev/null; then
-            echo "❌ CIPHER is already running (PID: $OLD_PID)"
-            exit 1
+health() {
+    curl --silent --fail --max-time 1 "$1" >/dev/null 2>&1
+}
+
+wait_for() {
+    local url="$1"
+    local name="$2"
+    local attempt
+    for attempt in $(seq 1 40); do
+        if health "$url"; then
+            return 0
         fi
-        rm "$PID_FILE"
+        sleep 0.5
+    done
+    echo "❌ $name did not become ready at $url"
+    return 1
+}
+
+pid_belongs_to_cipher() {
+    local pid="$1"
+    local command
+    command="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+    [ -n "$command" ] && [[ "$command" == *"$DIR"* || "$command" == *"main.py"* ]]
+}
+
+read_pids() {
+    PIDS=()
+    if [ -f "$PID_FILE" ]; then
+        while IFS= read -r pid; do
+            if [ -n "$pid" ]; then
+                PIDS+=("$pid")
+            fi
+        done < "$PID_FILE"
     fi
+}
+
+cleanup_pid_file() {
+    rm -f "$PID_FILE"
+}
+
+start() {
+    read_pids
+    local existing=()
+    local pid
+    for pid in "${PIDS[@]}"; do
+        if kill -0 "$pid" 2>/dev/null && pid_belongs_to_cipher "$pid"; then
+            existing+=("$pid")
+        fi
+    done
+    if [ "${#existing[@]}" -gt 0 ]; then
+        echo "❌ CIPHER is already running (PID: ${existing[*]})"
+        exit 1
+    fi
+    cleanup_pid_file
 
     check_deps
 
     echo "🚀 Starting CIPHER..."
 
-    # Start backend
     cd "$BACKEND_DIR"
-    nohup "$VENV_DIR/bin/python3" main.py > "$LOG_DIR/backend.log" 2>&1 &
-    BACKEND_PID=$!
-    echo "   Backend started (PID: $BACKEND_PID)"
+    nohup "$VENV_PY" main.py > "$LOG_DIR/backend.log" 2>&1 &
+    local backend_pid=$!
+    cd "$DIR"
 
-    # Wait for backend to be ready
-    sleep 2
+    if ! wait_for "http://127.0.0.1:8765/" "Backend"; then
+        kill "$backend_pid" 2>/dev/null || true
+        cleanup_pid_file
+        echo "   See $LOG_DIR/backend.log"
+        exit 1
+    fi
+    echo "   Backend started (PID: $backend_pid)"
 
-    # Start frontend
     cd "$FRONTEND_DIR"
-    nohup npx vite --host > "$LOG_DIR/frontend.log" 2>&1 &
-    FRONTEND_PID=$!
-    echo "   Frontend started (PID: $FRONTEND_PID)"
+    nohup "$VITE_BIN" --host 127.0.0.1 > "$LOG_DIR/frontend.log" 2>&1 &
+    local frontend_pid=$!
+    cd "$DIR"
 
-    echo "$BACKEND_PID" > "$PID_FILE"
-    echo "$FRONTEND_PID" >> "$PID_FILE"
+    if ! wait_for "http://127.0.0.1:5173/" "Frontend"; then
+        kill "$frontend_pid" "$backend_pid" 2>/dev/null || true
+        cleanup_pid_file
+        echo "   See $LOG_DIR/frontend.log and $LOG_DIR/backend.log"
+        exit 1
+    fi
+    echo "   Frontend started (PID: $frontend_pid)"
+
+    printf '%s\n%s\n' "$backend_pid" "$frontend_pid" > "$PID_FILE"
 
     echo ""
     echo "✅ CIPHER is running!"
-    echo "   Frontend: http://localhost:5173"
-    echo "   Backend:  http://localhost:8765"
+    echo "   Frontend: http://127.0.0.1:5173"
+    echo "   Backend:  http://127.0.0.1:8765"
     echo ""
     echo "   To stop:  ./cipher stop"
     echo "   Logs:     $LOG_DIR"
+    if [ ! -f "$BACKEND_DIR/.env" ]; then
+        echo "   ⚠️  Configure backend/.env before using Gemini or OLLAMA_URL overrides."
+    fi
 }
 
 stop() {
-    if [ ! -f "$PID_FILE" ]; then
+    read_pids
+    if [ "${#PIDS[@]}" -eq 0 ]; then
         echo "❌ CIPHER is not running."
+        cleanup_pid_file
         return
     fi
 
     echo "🛑 Stopping CIPHER..."
-    while read -r PID; do
-        if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
-            kill "$PID" 2>/dev/null || true
-            echo "   Stopped PID: $PID"
+    local pid
+    for pid in "${PIDS[@]}"; do
+        if kill -0 "$pid" 2>/dev/null && pid_belongs_to_cipher "$pid"; then
+            kill "$pid" 2>/dev/null || true
+            echo "   Stopped PID: $pid"
         fi
-    done < "$PID_FILE"
-    rm -f "$PID_FILE"
+    done
+
+    local attempt
+    for attempt in $(seq 1 20); do
+        local alive=0
+        for pid in "${PIDS[@]}"; do
+            if kill -0 "$pid" 2>/dev/null && pid_belongs_to_cipher "$pid"; then
+                alive=1
+                break
+            fi
+        done
+        if [ "$alive" -eq 0 ]; then
+            break
+        fi
+        sleep 0.25
+    done
+
+    for pid in "${PIDS[@]}"; do
+        if kill -0 "$pid" 2>/dev/null && pid_belongs_to_cipher "$pid"; then
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+    done
+
+    cleanup_pid_file
     echo "✅ CIPHER stopped."
 }
 
 status() {
-    if [ -f "$PID_FILE" ]; then
-        echo "📊 CIPHER Status:"
-        while read -r PID; do
-            if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
-                echo "   ✅ Process $PID is running"
-            else
-                echo "   ❌ Process $PID is NOT running"
-            fi
-        done < "$PID_FILE"
-    else
+    read_pids
+    if [ "${#PIDS[@]}" -eq 0 ]; then
         echo "❌ CIPHER is not running."
+        echo ""
+        echo "   Frontend: http://127.0.0.1:5173"
+        echo "   Backend:  http://127.0.0.1:8765"
+        return
+    fi
+
+    echo "📊 CIPHER Status:"
+    local pid
+    for pid in "${PIDS[@]}"; do
+        if kill -0 "$pid" 2>/dev/null && pid_belongs_to_cipher "$pid"; then
+            echo "   ✅ Process $pid is running"
+        else
+            echo "   ❌ Process $pid is NOT running"
+        fi
+    done
+
+    if health "http://127.0.0.1:8765/"; then
+        echo "   ✅ Backend health check passed"
+    else
+        echo "   ❌ Backend health check failed"
+    fi
+    if health "http://127.0.0.1:5173/"; then
+        echo "   ✅ Frontend health check passed"
+    else
+        echo "   ❌ Frontend health check failed"
     fi
     echo ""
-    echo "   Frontend: http://localhost:5173"
-    echo "   Backend:  http://localhost:8765"
+    echo "   Frontend: http://127.0.0.1:5173"
+    echo "   Backend:  http://127.0.0.1:8765"
 }
 
 install() {
@@ -120,8 +221,6 @@ install() {
     </array>
     <key>RunAtLoad</key>
     <true/>
-    <key>KeepAlive</key>
-    <true/>
     <key>WorkingDirectory</key>
     <string>$DIR</string>
     <key>StandardOutPath</key>
@@ -132,9 +231,10 @@ install() {
 </plist>
 EOF
 
+    launchctl unload "$PLIST_PATH" 2>/dev/null || true
     launchctl load "$PLIST_PATH" 2>/dev/null || true
     echo "✅ CIPHER will now start automatically when you log in."
-    echo "   Plist installed at: $PLIST_PATH"
+    echo "   LaunchAgent installed at: $PLIST_PATH"
 }
 
 uninstall() {
@@ -148,7 +248,6 @@ uninstall() {
     fi
 }
 
-# Main
 case "${1:-start}" in
     start)   start ;;
     stop)    stop ;;
