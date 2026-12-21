@@ -1,6 +1,6 @@
 #!/bin/bash
 # CIPHER — macOS AI Assistant Launcher
-# Usage: ./cipher [start|stop|restart|status|install|uninstall]
+# Usage: ./cipher [voice|start|stop|restart|status|install|uninstall]
 
 set -euo pipefail
 
@@ -52,6 +52,7 @@ pid_belongs_to_cipher() {
     [ -n "$command" ] && [[ "$command" == *"$DIR"* || "$command" == *"main.py"* ]]
 }
 
+# Bash 3.2 with nounset cannot expand an empty array without the + guard.
 read_pids() {
     PIDS=()
     if [ -f "$PID_FILE" ]; then
@@ -71,7 +72,7 @@ start() {
     read_pids
     local existing=()
     local pid
-    for pid in "${PIDS[@]}"; do
+    for pid in ${PIDS[@]+"${PIDS[@]}"}; do
         if kill -0 "$pid" 2>/dev/null && pid_belongs_to_cipher "$pid"; then
             existing+=("$pid")
         fi
@@ -87,7 +88,7 @@ start() {
     echo "🚀 Starting CIPHER..."
 
     cd "$BACKEND_DIR"
-    nohup "$VENV_PY" main.py > "$LOG_DIR/backend.log" 2>&1 &
+    nohup "$VENV_PY" main.py >> "$LOG_DIR/backend.log" 2>&1 &
     local backend_pid=$!
     cd "$DIR"
 
@@ -100,7 +101,7 @@ start() {
     echo "   Backend started (PID: $backend_pid)"
 
     cd "$FRONTEND_DIR"
-    nohup "$VITE_BIN" --host 127.0.0.1 > "$LOG_DIR/frontend.log" 2>&1 &
+    nohup "$VITE_BIN" --host 127.0.0.1 >> "$LOG_DIR/frontend.log" 2>&1 &
     local frontend_pid=$!
     cd "$DIR"
 
@@ -136,7 +137,7 @@ stop() {
 
     echo "🛑 Stopping CIPHER..."
     local pid
-    for pid in "${PIDS[@]}"; do
+    for pid in ${PIDS[@]+"${PIDS[@]}"}; do
         if kill -0 "$pid" 2>/dev/null && pid_belongs_to_cipher "$pid"; then
             kill "$pid" 2>/dev/null || true
             echo "   Stopped PID: $pid"
@@ -146,7 +147,7 @@ stop() {
     local attempt
     for attempt in $(seq 1 20); do
         local alive=0
-        for pid in "${PIDS[@]}"; do
+        for pid in ${PIDS[@]+"${PIDS[@]}"}; do
             if kill -0 "$pid" 2>/dev/null && pid_belongs_to_cipher "$pid"; then
                 alive=1
                 break
@@ -158,7 +159,7 @@ stop() {
         sleep 0.25
     done
 
-    for pid in "${PIDS[@]}"; do
+    for pid in ${PIDS[@]+"${PIDS[@]}"}; do
         if kill -0 "$pid" 2>/dev/null && pid_belongs_to_cipher "$pid"; then
             kill -9 "$pid" 2>/dev/null || true
         fi
@@ -180,7 +181,7 @@ status() {
 
     echo "📊 CIPHER Status:"
     local pid
-    for pid in "${PIDS[@]}"; do
+    for pid in ${PIDS[@]+"${PIDS[@]}"}; do
         if kill -0 "$pid" 2>/dev/null && pid_belongs_to_cipher "$pid"; then
             echo "   ✅ Process $pid is running"
         else
@@ -248,7 +249,26 @@ uninstall() {
     fi
 }
 
+voice() {
+    local launched=false
+    if ! health "http://127.0.0.1:8765/" || ! health "http://127.0.0.1:5173/"; then
+        export CIPHER_VOICE=1
+        start
+        launched=true
+        trap 'stop; exit 0' INT TERM
+    fi
+    if [ "${1:-}" != "--no-open" ]; then
+        /usr/bin/open -a "Google Chrome" "http://127.0.0.1:5173/" || /usr/bin/open "http://127.0.0.1:5173/"
+    fi
+    echo 'Select Enable hands-free, allow microphone access, then say "Hey Cipher".'
+    if [ "$launched" = true ]; then
+        echo "Keep this terminal open. Press Ctrl+C here to stop CIPHER."
+        wait
+    fi
+}
+
 case "${1:-start}" in
+    voice)   voice "${2:-}" ;;
     start)   start ;;
     stop)    stop ;;
     restart) stop; sleep 1; start ;;
@@ -256,9 +276,10 @@ case "${1:-start}" in
     install) install ;;
     uninstall) uninstall ;;
     *)
-        echo "Usage: $0 [start|stop|restart|status|install|uninstall]"
+        echo "Usage: $0 [voice|start|stop|restart|status|install|uninstall]"
         echo ""
         echo "Commands:"
+        echo "  voice      Start and open hands-free setup in Chrome"
         echo "  start      Start CIPHER (frontend + backend)"
         echo "  stop       Stop CIPHER"
         echo "  restart    Restart CIPHER"

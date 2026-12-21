@@ -1,17 +1,19 @@
 import asyncio
 import logging
+import sys
 from contextlib import asynccontextmanager
 from typing import Any, Awaitable
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from config import CORS_ORIGINS, HOST, PORT
+from config import CORS_ORIGINS, HOST, PORT, OLLAMA_MODEL, OLLAMA_URL
 from routers.websocket import router as ws_router
 from services.memory_management import init_db, recent_entries
 from services.system_actions import get_active_app, get_system_info
 from services.system_info import battery_status, wifi_status
-from services.task_planning import close_http_client
+from services.local_ollama import voice_endpoint
+from services.task_planning import close_http_client, get_http_client
 from services.task_store import init_tasks
 
 logger = logging.getLogger(__name__)
@@ -29,8 +31,12 @@ async def _safe(awaitable: Awaitable[Any], fallback: Any) -> Any:
 async def lifespan(app: FastAPI):
     init_db()
     init_tasks()
-    yield
-    await close_http_client()
+    async with voice_endpoint(OLLAMA_URL, OLLAMA_MODEL) as endpoint:
+        get_http_client(endpoint)
+        try:
+            yield
+        finally:
+            await close_http_client()
 
 
 app = FastAPI(title="CIPHER AI Assistant — Siri for macOS", lifespan=lifespan)
@@ -58,6 +64,8 @@ async def root():
 
 @app.get("/status")
 async def full_status():
+    if sys.platform != "darwin":
+        return {"desktop_actions": False}
     loop = asyncio.get_running_loop()
     batt, wifi, sys_info, active_app = await asyncio.gather(
         _safe(loop.run_in_executor(None, battery_status), {}),
@@ -76,7 +84,7 @@ async def full_status():
 @app.get("/history")
 async def get_history(limit: int = 20):
     limit = max(1, min(limit, 100))
-    return recent_entries(limit)
+    return await asyncio.to_thread(recent_entries, limit)
 
 
 if __name__ == "__main__":
