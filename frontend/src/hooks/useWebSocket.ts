@@ -6,7 +6,7 @@ export function useWebSocket(onMessage: MessageHandler) {
   const ws = useRef<WebSocket | null>(null);
   const retries = useRef(0);
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const shouldReconnect = useRef(true);
+  const shouldReconnect = useRef(false);
   const mounted = useRef(true);
   const [isConnected, setIsConnected] = useState(false);
   const onMessageRef = useRef(onMessage);
@@ -59,8 +59,7 @@ export function useWebSocket(onMessage: MessageHandler) {
       setIsConnected(false);
       if (!mounted.current || !shouldReconnect.current) return;
 
-
-      const delay = Math.min(1000 * 2 ** retries.current, 30000);
+      const delay = Math.min(200 * 2 ** retries.current, 5000);
       retries.current = Math.min(5, retries.current + 1);
       reconnectTimer.current = setTimeout(connect, delay);
     };
@@ -82,7 +81,16 @@ export function useWebSocket(onMessage: MessageHandler) {
 
   useEffect(() => {
     mounted.current = true;
+    const resume = () => {
+      if (shouldReconnect.current && !document.hidden) connect();
+    };
+    window.addEventListener("online", resume);
+    window.addEventListener("pageshow", resume);
+    document.addEventListener("visibilitychange", resume);
     return () => {
+      window.removeEventListener("online", resume);
+      window.removeEventListener("pageshow", resume);
+      document.removeEventListener("visibilitychange", resume);
       mounted.current = false;
       shouldReconnect.current = false;
       clearReconnectTimer();
@@ -92,7 +100,7 @@ export function useWebSocket(onMessage: MessageHandler) {
         ws.current = null;
       }
     };
-  }, [clearReconnectTimer]);
+  }, [clearReconnectTimer, connect]);
 
   return { send, connect, isConnected };
 }
