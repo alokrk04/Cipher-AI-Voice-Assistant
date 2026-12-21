@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-export function useSpeechSynthesis(onDone?: () => void) {
+export function useSpeechSynthesis() {
   const queue = useRef<string[]>([]);
   const speaking = useRef(false);
   const startScheduled = useRef(false);
@@ -8,8 +8,7 @@ export function useSpeechSynthesis(onDone?: () => void) {
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [supported] = useState(() => !!window.speechSynthesis);
   const dequeueRef = useRef<(gen: number) => void>(() => {});
-  const onDoneRef = useRef(onDone);
-  onDoneRef.current = onDone;
+  const watchdog = useRef<number | undefined>(undefined);
   const voiceRef = useRef<SpeechSynthesisVoice | null>(null);
 
   const dequeue = useCallback((gen: number) => {
@@ -19,7 +18,6 @@ export function useSpeechSynthesis(onDone?: () => void) {
       speaking.current = false;
       startScheduled.current = false;
       setIsSpeaking(false);
-      onDoneRef.current?.();
       return;
     }
 
@@ -39,23 +37,35 @@ export function useSpeechSynthesis(onDone?: () => void) {
     utterance.volume = 1;
     if (voiceRef.current) utterance.voice = voiceRef.current;
 
-    utterance.onend = () => {
-      if (gen === generation.current) dequeueRef.current(gen);
+    let finished = false;
+    const advance = () => {
+      if (finished || gen !== generation.current) return;
+      finished = true;
+      window.clearTimeout(watchdog.current);
+      dequeueRef.current(gen);
     };
+    utterance.onend = advance;
     utterance.onerror = (event) => {
       if (gen !== generation.current) return;
       if (event.error !== "canceled" && event.error !== "interrupted") {
         console.warn("speechSynthesis error:", event.error);
       }
-      dequeueRef.current(gen);
+      advance();
     };
+
+    // Some browser voices never deliver an end event after a device change.
+    watchdog.current = window.setTimeout(() => {
+      if (finished || gen !== generation.current) return;
+      window.speechSynthesis.cancel();
+      advance();
+    }, Math.max(15000, text.length * 150));
 
     try {
       window.speechSynthesis.resume();
       window.speechSynthesis.speak(utterance);
     } catch (error) {
       console.warn("speechSynthesis speak failed:", error);
-      dequeueRef.current(gen);
+      advance();
     }
   }, []);
 
@@ -64,12 +74,13 @@ export function useSpeechSynthesis(onDone?: () => void) {
   const scheduleStart = useCallback(() => {
     if (startScheduled.current || speaking.current) return;
     startScheduled.current = true;
+    setIsSpeaking(true);
     const gen = generation.current;
-    setTimeout(() => {
+    queueMicrotask(() => {
       if (gen === generation.current) {
         dequeueRef.current(gen);
       }
-    }, 50);
+    });
   }, []);
 
   useEffect(() => {
@@ -85,11 +96,14 @@ export function useSpeechSynthesis(onDone?: () => void) {
             voice.name.includes("Daniel"))
       );
       const english = voices.find((voice) => voice.lang.startsWith("en"));
-      voiceRef.current = preferred || english || null;
+      voiceRef.current = voices.find((v) => v.localService && v.lang.startsWith("en")) || preferred || english || null;
     };
     load();
     window.speechSynthesis.onvoiceschanged = load;
     return () => {
+      window.clearTimeout(watchdog.current);
+      generation.current += 1;
+      queue.current = [];
       window.speechSynthesis.onvoiceschanged = null;
       window.speechSynthesis.cancel();
     };
@@ -98,8 +112,9 @@ export function useSpeechSynthesis(onDone?: () => void) {
   const speak = useCallback((text: string) => {
     if (!supported) return;
     generation.current += 1;
+    window.clearTimeout(watchdog.current);
     window.speechSynthesis.cancel();
-    queue.current = [text];
+    queue.current = text.match(/[\s\S]{1,140}(?:\s|$)|[\s\S]{1,140}/g) ?? [];
     speaking.current = false;
     startScheduled.current = false;
     setIsSpeaking(false);
@@ -125,12 +140,14 @@ export function useSpeechSynthesis(onDone?: () => void) {
 
   const stop = useCallback(() => {
     generation.current += 1;
+    window.clearTimeout(watchdog.current);
     queue.current = [];
     speaking.current = false;
     startScheduled.current = false;
     setIsSpeaking(false);
-    window.speechSynthesis.cancel();
-  }, []);
+    if (supported) window.speechSynthesis.cancel();
+  }, [supported]);
 
-  return { speak, enqueue, stop, warmup, isSpeaking, supported };
+  const busy = () => speaking.current || startScheduled.current;
+  return { busy, speak, enqueue, stop, warmup, isSpeaking, supported };
 }

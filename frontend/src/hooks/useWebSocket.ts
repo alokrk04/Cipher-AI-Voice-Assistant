@@ -5,7 +5,6 @@ type MessageHandler = (data: Record<string, unknown>) => void;
 export function useWebSocket(onMessage: MessageHandler) {
   const ws = useRef<WebSocket | null>(null);
   const retries = useRef(0);
-  const maxRetries = 10;
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const shouldReconnect = useRef(true);
   const mounted = useRef(true);
@@ -39,6 +38,7 @@ export function useWebSocket(onMessage: MessageHandler) {
     };
 
     socket.onmessage = (event) => {
+      if (ws.current !== socket || !mounted.current) return;
       try {
         const data = JSON.parse(event.data);
         if (data && typeof data === "object") {
@@ -54,15 +54,14 @@ export function useWebSocket(onMessage: MessageHandler) {
     };
 
     socket.onclose = () => {
-      if (ws.current === socket) {
-        ws.current = null;
-        setIsConnected(false);
-      }
+      if (ws.current !== socket) return;
+      ws.current = null;
+      setIsConnected(false);
       if (!mounted.current || !shouldReconnect.current) return;
-      if (retries.current >= maxRetries) return;
+
 
       const delay = Math.min(1000 * 2 ** retries.current, 30000);
-      retries.current += 1;
+      retries.current = Math.min(5, retries.current + 1);
       reconnectTimer.current = setTimeout(connect, delay);
     };
 
