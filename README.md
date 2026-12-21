@@ -2,7 +2,9 @@
 
 On a configured Mac, run `./cipher voice` from this directory. Keep the terminal open. In Chrome select **Enable hands-free** and allow microphone access. Use one active CIPHER tab. Wait for **Ready for “Hey Cipher”**.
 
-Say **“Hey Cipher, what time is it?”** or say **“Hey Cipher”** by itself, wait for “I'm listening,” and give one request within 12 seconds. CIPHER returns to standby after each reply. Use **“Hey Cipher, stop”** during ordinary playback to silence the reply. This does not undo a command or cancel a running model request. **“Hey Cipher, stop listening”** turns voice off until you select **Enable voice**.
+Say **“Hey Cipher, open Calculator”** without pausing. A short tone and **Listening** signal that the browser heard the name. You can also say **“Hey Cipher”** by itself and give one request within 12 seconds. The microphone stays open between the name and your request. CIPHER acts only on final transcripts and returns to standby after each reply.
+
+Use **“Hey Cipher, stop”** during ordinary playback to silence the reply. This does not undo a command or cancel a running model request. **“Hey Cipher, stop listening”** turns voice off until you select **Enable voice**.
 
 For actions that need approval, listen to the readback. If asked for 42, say **“Confirm forty-two”** or **“Cancel”** after the prompt ends. The number changes on each request and expires after 60 seconds by default. Buttons also work. The code guards against accidental responses. It does not identify the speaker. Anyone within earshot can use the assistant. Turn voice off in shared spaces.
 
@@ -69,14 +71,15 @@ Use a fresh private `backend/.env` based on [.env.example](.env.example). Rotate
 ## Architecture and verification
 
 ```text
-Browser speech → final transcript → wake or approval gate → WebSocket
+Browser speech → partial wake match → local tone and listening indicator
+               → final transcript → wake or approval gate → WebSocket
   → FastAPI intent rules → SQLite alerts, approved tools or streaming Ollama
   ← reminders and response fragments → transcript, orb and speech queue
 ```
 
 In the backend virtual environment run `python -m pytest` and `python -m scripts.bench_stream` from `backend`. Run `npm run test:voice` from `frontend` with Chrome installed. The browser tests build the UI and use a separate server on port 18765, simulated audio, mocked actions and a temporary database.
 
-A synthetic run of 30 turns with 20 simulated frames spaced 10 ms apart measured first fragment p50/p95 of 33.3/33.6 ms and completion of 222.0/222.9 ms. This measures scheduling only. For a live benchmark record speech end, final transcript, first fragment and utterance start on one browser clock.
+A synthetic run of 30 turns with 20 simulated frames spaced 10 ms apart measured first fragment p50/p95 of 33.3/33.5 ms and completion of 221.7/222.8 ms. This measures scheduling only. See the [voice pipeline audit](docs/voice-pipeline.md) for wake timing, remaining risks and the device checklist.
 
 ## Validation and engineering roadmap
 
