@@ -24,6 +24,7 @@ with tempfile.TemporaryDirectory() as temp:
     task_planning.browse = AsyncMock(return_value="Mock browser.")
     task_planning.handle_action_intent = AsyncMock(return_value="Mock desktop action.")
     task_planning._local_or_fallback = AsyncMock(return_value="Mock chat.")
+    task_planning.sys = SimpleNamespace(platform="darwin")
     voice_commands.sys = SimpleNamespace(platform="darwin")
     voice_tasks.sys = SimpleNamespace(platform="test")
     system_actions.execute_terminal = AsyncMock(return_value={"success": True, "stdout": "Mock command finished."})

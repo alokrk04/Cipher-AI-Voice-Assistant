@@ -28,6 +28,21 @@ async function start(page: Page) {
       abort() { if (w.mic === this) w.mic = undefined; }
     }
     w.SpeechRecognition = Recognition;
+    w.cues = [];
+    const startNote = OscillatorNode.prototype.start;
+    OscillatorNode.prototype.start = function (at) {
+      w.cues.push(performance.now());
+      return startNote.call(this, at);
+    };
+    w.requests = [];
+    const send = WebSocket.prototype.send;
+    WebSocket.prototype.send = function (data) {
+      w.socket = this;
+      if (typeof data === "string" && JSON.parse(data).type === "transcript") {
+        w.requests.push({ text: JSON.parse(data).text, at: performance.now() });
+      }
+      return send.call(this, data);
+    };
     w.heard = [];
     w.push = (text: string, final = true) => {
       const mic = w.mic;
@@ -63,8 +78,9 @@ test("wake, approval, cancellation, and return to standby without a click", asyn
   await page.waitForTimeout(500);
   await expect(page.locator(".user")).toHaveCount(0);
   await page.evaluate(() => (window as any).push("Hey Cipher run command date", false));
-  await page.waitForTimeout(500);
-  await expect(page.locator(".user")).toHaveCount(0);
+  await expect(status).toHaveText("Listening");
+  await expect(page.locator(".user:not(.interim)")).toHaveCount(0);
+  await expect(page.locator(".confirmation-panel")).toHaveCount(0);
   await say(page, "Hey Cipher");
   await expect(status).toHaveText("Listening");
   await say(page, "run command uptime");
@@ -153,4 +169,129 @@ test("voice cancellation removes a scheduled task only after approval", async ({
   await say(page, "confirm " + code);
   await expect(page.locator(".assistant").last()).toContainText("Cancelled task");
   await expect(page.locator(".agenda")).toHaveCount(0);
+});
+
+test("the first partial wake plays one cue and the final goes straight to the socket", async ({ page }) => {
+  await start(page);
+  const cue = await page.evaluate(() => {
+    const w = window as any;
+    w.firstMic = w.mic;
+    const start = performance.now();
+    w.push("Hey Ciper", false);
+    w.push("Hey Ciper open", false);
+    w.push("Hey Ciper open Calendar", false);
+    return { elapsed: w.cues[0] - start, cues: w.cues.length, sent: w.requests.length };
+  });
+  expect(cue.cues).toBe(1);
+  expect(cue.sent).toBe(0);
+  expect(cue.elapsed).toBeLessThan(100);
+  await expect(page.getByRole("status")).toHaveText("Listening");
+  await expect(page.locator(".interim")).toContainText("open Calendar");
+  const request = await page.evaluate(() => {
+    const w = window as any;
+    const start = performance.now();
+    w.push("Hey Ciper open Calculator");
+    return { sameMic: w.firstMic === w.mic, elapsed: w.requests[0]?.at - start,
+      requests: w.requests.map((r: any) => r.text), cues: w.cues.length };
+  });
+  expect(request.sameMic).toBe(true);
+  expect(request.requests).toEqual(["open Calculator"]);
+  expect(request.elapsed).toBeLessThan(100);
+  expect(request.cues).toBe(1);
+  console.log("Simulated browser event to cue (ms)", cue.elapsed, "final to send (ms)", request.elapsed);
+  await expect(page.locator(".assistant")).toContainText("Mock desktop action.");
+});
+
+test("no mic reset or spoken acknowledgement between wake and follow-up", async ({ page }) => {
+  await start(page);
+  await page.evaluate(() => {
+    const w = window as any;
+    w.firstMic = w.mic;
+    w.push("Hey Cipher");
+  });
+  await expect(page.getByRole("status")).toHaveText("Listening");
+  expect(await page.evaluate(() => {
+    const w = window as any;
+    return w.firstMic === w.mic && !w.heard.some((text: string) => text.trim());
+  })).toBe(true);
+  await page.evaluate(() => {
+    const w = window as any;
+    w.push("open");
+    w.push("Calculator");
+  });
+  await expect(page.locator(".user")).toHaveText("Youopen Calculator");
+  await expect(page.locator(".assistant")).toContainText("Mock desktop action.");
+});
+
+test("a misheard interim wake cannot arm the next command", async ({ page }) => {
+  await start(page);
+  await page.evaluate(() => (window as any).push("Hey Cipher", false));
+  await expect(page.getByRole("status")).toHaveText("Listening");
+  await say(page, "They said something different");
+  await expect(page.getByRole("status")).toContainText("Ready");
+  await say(page, "open calculator");
+  expect(await page.evaluate(() => (window as any).requests)).toEqual([]);
+});
+
+test("cancel and a fresh wake take priority over an unfinished command", async ({ page }) => {
+  await start(page);
+  await say(page, "Hey Cipher open");
+  await say(page, "cancel");
+  await expect.poll(() => page.evaluate(() => (window as any).heard.at(-1))).toBe("Standing by.");
+  await expect(page.getByRole("status")).toContainText("Ready");
+  await say(page, "Hey Cipher");
+  await say(page, "Can you hear me?");
+  await say(page, "open");
+  await say(page, "Hey Cipher what time is it?");
+  await expect(page.locator(".assistant")).toContainText("It's");
+  expect(await page.evaluate(() => (window as any).requests.map((r: any) => r.text))).toEqual(["what time is it"]);
+});
+
+test("back-to-back finals dispatch once even before React can rerender", async ({ page }) => {
+  await start(page);
+  await page.evaluate(() => {
+    const w = window as any;
+    w.push("Hey Cipher, can you hear me?");
+    w.push("What time is it?");
+    w.push("open Safari");
+  });
+  await expect(page.locator(".assistant")).toContainText("It's");
+  expect(await page.evaluate(() => (window as any).requests.map((r: any) => r.text))).toEqual(["What time is it"]);
+});
+
+test("a short mic restart preserves the wake window but a sleeping tab cannot extend it", async ({ page }) => {
+  await start(page);
+  await say(page, "Hey Cipher");
+  await page.evaluate(() => {
+    const w = window as any;
+    w.firstMic = w.mic;
+    w.mic.onend();
+  });
+  await page.waitForFunction(() => (window as any).firstMic !== (window as any).mic);
+  await expect(page.getByRole("status")).toHaveText("Listening");
+  await page.evaluate(() => {
+    const now = Date.now;
+    Date.now = () => now() + 12_001;
+    (window as any).push("open Calculator");
+    Date.now = now;
+  });
+  await expect(page.getByRole("status")).toContainText("Ready");
+  expect(await page.evaluate(() => (window as any).requests)).toEqual([]);
+});
+
+test("reconnect returns to standby and does not reuse the previous wake", async ({ page }) => {
+  await start(page);
+  await say(page, "Hey Cipher");
+  await expect(page.getByRole("status")).toHaveText("Listening");
+  await page.evaluate(() => {
+    const w = window as any;
+    w.firstSocket = w.socket;
+    w.firstSocket.close();
+  });
+  await page.waitForFunction(() => (window as any).firstSocket !== (window as any).socket);
+  await expect(page.getByRole("status")).toContainText("Ready");
+  await say(page, "Open Calculator");
+  expect(await page.evaluate(() => (window as any).requests)).toEqual([]);
+  await say(page, "Hey Cipher open Calculator");
+  await expect(page.locator(".assistant")).toContainText("Mock desktop action.");
 });
