@@ -46,3 +46,9 @@ TERMINAL_ALLOWED_COMMANDS = {
 
 MAX_MESSAGE_LENGTH = max(1, int(os.environ.get("MAX_MESSAGE_LENGTH", "2000")))
 CONFIRMATION_TTL_SECONDS = max(1, int(os.environ.get("CONFIRMATION_TTL_SECONDS", "60")))
+
+# Voice input can select an enabled name. It cannot supply Shortcut arguments.
+ALLOWED_SHORTCUTS = tuple(
+    item.strip() for item in os.getenv("ALLOWED_SHORTCUTS", "").split(",")
+    if item.strip() and not item.strip().startswith("-")
+)

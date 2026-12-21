@@ -21,6 +21,7 @@ class PendingAction:
     description: str
     execute: Callable[[], Awaitable[str]]
     id: str = field(default_factory=lambda: secrets.token_urlsafe(8))
+    voice_code: str = field(default_factory=lambda: str(10 + secrets.randbelow(90)))
     created_at: float = field(default_factory=time.monotonic)
 
     def is_expired(self) -> bool:
@@ -42,4 +43,11 @@ def validate_terminal_command(command: str) -> list[str]:
     if "/" in argv[0] or executable not in TERMINAL_ALLOWED_COMMANDS:
         allowed = ", ".join(sorted(TERMINAL_ALLOWED_COMMANDS)) or "none"
         raise UnsafeCommandError(f"Commands are limited to: {allowed}.")
+    forms = {
+        "date": [[], ["+%Y-%m-%d"]],
+        "uptime": [[]], "df": [[], ["-h"], ["-h", "/"]],
+        "whoami": [[]], "sw_vers": [[]], "pmset": [["-g", "batt"]],
+    }
+    if argv[0] != executable or argv[1:] not in forms.get(executable, []):
+        raise UnsafeCommandError("Unsupported command arguments.")
     return argv

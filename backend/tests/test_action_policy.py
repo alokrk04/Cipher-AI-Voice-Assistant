@@ -45,9 +45,10 @@ def test_rejects_unsafe_or_unlisted_commands(command):
         validate_terminal_command(command)
 
 
-def test_shell_substitution_is_not_evaluated():
-    argv = validate_terminal_command("date $(whoami)")
-    assert argv == ["date", "$(whoami)"]
+@pytest.mark.parametrize("command", ["date $(whoami)", "pmset sleepnow", "date 01010101", "df /tmp"])
+def test_rejects_unreviewed_arguments(command):
+    with pytest.raises(UnsafeCommandError):
+        validate_terminal_command(command)
 
 
 def test_pending_action_expires(monkeypatch):
