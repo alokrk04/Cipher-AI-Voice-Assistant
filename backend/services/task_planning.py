@@ -1,7 +1,9 @@
 import asyncio
 import logging
 import re
+import sys
 import urllib.parse
+from datetime import datetime
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -9,8 +11,10 @@ import httpx
 
 from services.streaming import Emit, InterruptedStream, consume
 from config import CLOUD_ENABLED, GEMINI_API_KEY, OLLAMA_URL, OLLAMA_MODEL
-from services import calendar_access, mail_access, notes, system_actions, system_info
-from services.action_policy import PendingAction, UnsafeCommandError, validate_terminal_command
+from services import calendar_access, mail_access, notes, system_actions, system_info, task_store
+from services.action_policy import PendingAction
+from services.voice_tasks import schedule_intent, handle_schedule
+from services.voice_commands import browse, command_help, is_web_command, open_windows_app, prepare_command
 from services.memory_management import context_string, store_entry
 
 logger = logging.getLogger(__name__)
@@ -22,11 +26,9 @@ if _has_gemini:
 
     client = genai.Client(api_key=GEMINI_API_KEY)
 
-SIMPLE_INTENTS = {"greeting", "farewell", "thanks", "identity", "small_talk", "capabilities"}
 CLOUD_INTENTS = {"code", "research", "planning"}
 
 _http_client: httpx.AsyncClient | None = None
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 def get_http_client(endpoint: str = OLLAMA_URL) -> httpx.AsyncClient:
@@ -50,6 +52,26 @@ async def _to_thread(fn: Callable[..., Any], *args: Any) -> Any:
 def classify_intent(text: str) -> str:
     lower = text.lower()
 
+    if re.fullmatch(r"(?:(?:list|show|read) (?:my |the )?(?:commands|shortcuts)|what commands can you run)", lower):
+        return "command_help"
+    if lower != "open youtube" and is_web_command(text):
+        return "browse"
+    if re.match(r"^(?:open|start|launch) file explorer$", lower):
+        return "open_app"
+    scheduled = schedule_intent(text)
+    if scheduled:
+        return scheduled
+    if re.match(r"^(?:run|execute)\s+", lower):
+        return "run_terminal"
+    if re.match(r"^(?:send|compose|write)\b", lower) and re.search(r"\bwhats ?app\b", lower):
+        return "send_whatsapp"
+    if re.match(r"^(?:send|compose|write) (?:an? )?(?:e-?mail|message)\b", lower):
+        return "send_email"
+    if re.match(r"^(?:take|make|create|write|add) (?:a )?note\b", lower):
+        return "create_note"
+    if re.match(r"^(?:what(?:'s| is)|show|tell|read|check|list).*\breminders\b", lower):
+        return "get_reminders"
+
     if re.search(r"\b(date|time|day|today|clock)\b", lower) and re.search(r"\b(what|whats|current|tell|is it|is today)\b", lower):
         if not re.search(r"\b(event|calendar|schedule|meeting|appointment)\b", lower):
             return "date_time"
@@ -64,9 +86,6 @@ def classify_intent(text: str) -> str:
         return "uptime"
     if re.search(r"\b(disk|storage|space|hard drive)\b", lower) and re.search(r"\b(how much|free|used|available|status|left)\b", lower):
         return "disk_status"
-
-    if re.search(r"\b(run|execute)\s+(command|terminal|shell|script|a\s+command)\b", lower):
-        return "run_terminal"
 
     if re.search(r"\b(play|put on)\b", lower) and re.search(r"\b(youtube|yt|music|song|video|audio)\b", lower):
         return "play_youtube"
@@ -110,7 +129,7 @@ def classify_intent(text: str) -> str:
         return "empty_trash"
 
     if re.search(r"\b(calendar|events|event|schedule|appointment|meeting)\b", lower) or (re.search(r"\b(today|day)\b", lower) and re.search(r"\b(what|my|have|got|look|agenda)\b", lower)):
-        if re.search(r"\b(add|create|new|schedule|set.?up|make)\b", lower):
+        if re.search(r"\b(add|create|new|set.?up|make)\b", lower):
             return "create_event"
         return "check_calendar"
 
@@ -207,14 +226,6 @@ async def route_to_gemini(text: str, context: str, system_extra: str = "") -> st
     return text_response
 
 
-async def _execute_terminal(cmd: str) -> str:
-    result = await system_actions.execute_terminal(cmd)
-    if result["success"]:
-        output = result["stdout"][:300]
-        return f"Executed: {cmd}\n{output}" if output else f"Executed: {cmd}"
-    return f"Command failed: {result['stderr'][:200]}"
-
-
 async def _execute_send_email(to: str, subject: str, body: str) -> str:
     await _to_thread(mail_access.send_email, to, subject, body)
     return f"Email sent to {to} with subject '{subject}'."
@@ -222,19 +233,13 @@ async def _execute_send_email(to: str, subject: str, body: str) -> str:
 
 async def _execute_whatsapp(url: str, contact_name: str) -> str:
     await system_actions._run_binary("open", url)
-    return f"Opening WhatsApp Web to send a message to {contact_name}."
+    return f"Opening a WhatsApp draft for {contact_name}. You still need to send it in WhatsApp."
 
 
 async def handle_action_intent(intent: str, text: str) -> str | PendingAction:
     lower = text.lower()
 
     try:
-        if intent == "date_time":
-            result = await system_actions._run_terminal('date "+%A, %B %d, %Y  %I:%M %p"')
-            if not result["success"] or not result["stdout"]:
-                return "I couldn't read the system clock."
-            return f"It's {result['stdout']}."
-
         if intent == "battery_status":
             batt = await _to_thread(system_info.battery_status)
             if not batt["present"]:
@@ -285,16 +290,18 @@ async def handle_action_intent(intent: str, text: str) -> str | PendingAction:
                 "maps": "Maps", "siri": "Siri", "calculator": "Calculator",
                 "contacts": "Contacts", "reminders": "Reminders",
             }
-            for keyword, app_name in app_map.items():
-                if keyword in lower:
-                    return await system_actions.open_app(app_name)
             match = re.search(r"(?:open|launch|start)\s+(.+?)$", text, re.IGNORECASE)
-            app = match.group(1).strip().title() if match else text.replace("open", "").strip().title()
+            requested = match.group(1).strip() if match else ""
+            if not re.fullmatch(r"[\w][\w .+-]{0,70}", requested):
+                return "Please give me just the application name."
+            app = app_map.get(requested.lower().replace("vs code", "vscode"), requested.title())
             return await system_actions.open_app(app)
 
         if intent == "quit_app":
-            match = re.search(r"(?:close|quit)\s+(?:app\s+)?(.+?)$", text, re.IGNORECASE)
-            app = match.group(1).strip().title() if match else "the app"
+            match = re.search(r"^(?:close|quit)\s+(?:app\s+)?(.+?)$", text, re.IGNORECASE)
+            if not match or not re.fullmatch(r"[\w][\w .+-]{0,70}", match[1]):
+                return "Please give me just the application name."
+            app = match[1].strip().title()
             return await system_actions.quit_app(app)
 
         if intent == "get_active_app":
@@ -377,20 +384,6 @@ async def handle_action_intent(intent: str, text: str) -> str | PendingAction:
             await _to_thread(system_info.set_clipboard, content)
             return "Copied to clipboard."
 
-        if intent == "run_terminal":
-            match = re.search(r"(?:run|execute)\s+(?:command|terminal|shell|script)\s+(.+?)$", text, re.IGNORECASE)
-            cmd = match.group(1).strip().strip("\"'") if match else text
-            try:
-                validate_terminal_command(cmd)
-            except UnsafeCommandError as exc:
-                return str(exc)
-            return PendingAction(
-                intent=intent,
-                action="run_terminal",
-                description=f"Run terminal command: {cmd}",
-                execute=lambda cmd=cmd: _execute_terminal(cmd),
-            )
-
         if intent == "check_calendar":
             events = await _to_thread(calendar_access.fetch_today_events)
             if not events:
@@ -401,22 +394,6 @@ async def handle_action_intent(intent: str, text: str) -> str | PendingAction:
             ]
             return "Here are your events today:\n" + "\n".join(lines)
 
-        if intent == "create_event":
-            title = "New Event"
-            start_date = ""
-            match = re.search(r"(?:add|create|schedule)\s+(?:an?\s+)?event\s+(?:called\s+|named\s+)?[\"']?(.+?)[\"']?(?:\s+(?:on|for)\s+(.+))?$", text, re.IGNORECASE)
-            if match:
-                title = match.group(1).strip()
-                if match.group(2):
-                    start_date = match.group(2).strip()
-            else:
-                fallback = re.search(r"(?:add|create|schedule)\s+(?:an?\s+)?(.+?)\s+(?:on|for)\s+(.+?)$", text, re.IGNORECASE)
-                if fallback:
-                    title = fallback.group(1).strip()
-                    start_date = fallback.group(2).strip()
-            await _to_thread(calendar_access.create_event, title, start_date)
-            return f"Created a new event: {title} on {start_date}." if start_date else f"Created a new event: {title} for today."
-
         if intent == "read_email":
             mails = await _to_thread(mail_access.read_inbox, 5)
             if not mails:
@@ -425,19 +402,25 @@ async def handle_action_intent(intent: str, text: str) -> str | PendingAction:
             return f"You have {len(mails)} unread emails:\n" + "\n".join(lines)
 
         if intent == "send_email":
-            to_match = re.search(r"(?:to|send)\s+([\w.@+-]+)", text)
-            subject_match = re.search(r"(?:subject|about|regarding)\s+[\"'](.+?)[\"']", text, re.IGNORECASE)
-            to = to_match.group(1) if to_match else ""
-            subject = subject_match.group(1) if subject_match else "From CIPHER"
-            if not to:
-                return "Who should I send the email to?"
-            if not _EMAIL_RE.match(to):
-                return "That doesn't look like a valid email address."
+            match = re.fullmatch(
+                r"(?:send|write|compose) (?:an? )?(?:e-?mail|message) to (.+?) "
+                r"(?:(?:with )?subject (.+?) )?(?:saying|body|that says) (.+)", text, re.I,
+            )
+            if not match:
+                return "Say send email to, then the address, then saying, followed by the message."
+            recipient, subject, body = match.groups()
+            to = re.sub(r"\s+at\s+", "@", recipient, flags=re.I)
+            to = re.sub(r"\s+dot\s+", ".", to, flags=re.I)
+            subject = subject or "From CIPHER"
+            if not re.fullmatch(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}", to):
+                return "I couldn't identify one complete email address. Please repeat the request."
+            if len(body) > 300 or len(subject) > 80:
+                return "Use a short message so I can read it back for approval."
             return PendingAction(
                 intent=intent,
                 action="send_email",
-                description=f"Send email to {to} with subject '{subject}'?",
-                execute=lambda to=to, subject=subject: _execute_send_email(to, subject, text),
+                description=f"Send an email to {to}? Subject {subject}. Message {body}.",
+                execute=lambda: _execute_send_email(to, subject, body),
             )
 
         if intent == "list_notes":
@@ -471,14 +454,14 @@ async def handle_action_intent(intent: str, text: str) -> str | PendingAction:
             reminders = await _to_thread(system_info.get_reminders)
             if not reminders:
                 return "You have no pending reminders."
-            lines = [f"• [{reminder['list']}] {reminder['title']}" for reminder in reminders]
+            lines = [f"• [{reminder['list']}] {reminder['title']}" for reminder in reminders[:10]]
             return "Your reminders:\n" + "\n".join(lines)
 
         if intent == "create_reminder":
-            match = re.search(r"(?:remind|create|make|add|set)\s+(?:me\s+)?(?:to\s+)?(.+?)$", text, re.IGNORECASE)
+            match = re.search(r"^(?:remind me|(?:create|make|add|set) (?:a )?reminder) (?:to )?(.+)$", text, re.I)
             title = match.group(1).strip() if match else text
             await _to_thread(system_info.create_reminder, title)
-            return f"I'll remind you to {title}."
+            return f"Added {title} to Apple Reminders without a due time."
 
         if intent == "search_contacts":
             match = re.search(r"(?:find|search|look\s+for|get)\s+(?:contact\s+)?(.+?)$", text, re.IGNORECASE)
@@ -519,28 +502,27 @@ async def handle_action_intent(intent: str, text: str) -> str | PendingAction:
             return f"Opening YouTube and searching for '{query}'."
 
         if intent == "send_whatsapp":
-            message_match = re.search(r"(?:saying|message|text|body)\s+(.+?)$", text, re.IGNORECASE)
-            message = message_match.group(1).strip() if message_match else "Hello from CIPHER!"
-            contact_match = re.search(r"(?:to|send|message)\s+(.+?)(?:\s+(?:on|via|through|using)\s+whatsapp|\s+(?:saying|message|text|body))", text, re.IGNORECASE)
-            contact_name = contact_match.group(1).strip() if contact_match else ""
-            if not contact_name and not message_match:
-                fallback = re.search(r"(?:to|send|message)\s+(.+?)$", text, re.IGNORECASE)
-                if fallback:
-                    contact_name = fallback.group(1).strip()
-            if not contact_name:
-                return "Who should I send the WhatsApp message to?"
+            match = re.fullmatch(
+                r"(?:send|write|compose) (?:an? )?(?:whats ?app )?(?:message )?to (.+?)"
+                r"(?: (?:on|via) whats ?app)? (?:saying|that says) (.+)", text, re.I,
+            )
+            if not match or len(match[2]) > 300:
+                return "Say send a WhatsApp message to, then the contact name, then saying and a short message."
+            contact_name, message = match.groups()
             contacts = await _to_thread(system_info.get_contacts, contact_name)
-            if not contacts:
-                return f"I couldn't find a contact named '{contact_name}' in your address book."
-            first_phone = contacts[0]["phone"].split(",")[0]
-            phone = re.sub(r"[^\d]", "", first_phone)
+            if len(contacts) != 1:
+                return "I couldn't identify a single contact. Please say their full name."
+            phones = [p.strip() for p in contacts[0]["phone"].split(",") if p.strip()]
+            if len(phones) != 1:
+                return "I need a contact with one phone number to open a draft."
+            phone = re.sub(r"[^\d]", "", phones[0])
             if not phone:
-                return f"I found {contacts[0]['name']} but they don't have a phone number saved."
+                return "This contact doesn't have a usable phone number."
             url = f"https://wa.me/{phone}?text={urllib.parse.quote(message)}"
             return PendingAction(
                 intent=intent,
                 action="send_whatsapp",
-                description=f"Open WhatsApp for {contacts[0]['name']} and send the drafted message?",
+                description=f"Open a WhatsApp draft for {contacts[0]['name']} at {phone}? Message {message}.",
                 execute=lambda url=url, name=contacts[0]["name"]: _execute_whatsapp(url, name),
             )
 
@@ -552,8 +534,31 @@ async def handle_action_intent(intent: str, text: str) -> str | PendingAction:
 
 
 async def process_intent(text: str, emit: Emit | None = None) -> str | PendingAction:
-    text = text.strip()
+    text = re.sub(r"^(?:(?:can|could|would) you )?(?:please )?", "", text.strip(), flags=re.I)
+    text = re.sub(r"^(in .{1,36}?)[:,]? remind me to (.+)$", r"remind me to \2 \1", text, flags=re.I)
+    text = text.rstrip(" .!?")
+    if not text:
+        return "What would you like me to do?"
     intent = classify_intent(text)
+    if intent in {"schedule_task", "list_tasks", "cancel_task", "create_event", "apple_reminder"}:
+        return await handle_schedule(intent, text)
+    if intent == "command_help":
+        return command_help()
+    if intent == "browse" or text.lower() == "open youtube":
+        return await browse(text)
+    if intent == "run_terminal":
+        return prepare_command(text)
+    if intent == "date_time":
+        return datetime.now().strftime("It's %A, %B %d, %I:%M %p.")
+    if intent == "open_app" and sys.platform == "win32":
+        return await open_windows_app(text)
+    if intent == "get_reminders" and "apple" not in text.lower():
+        if sys.platform != "darwin" or await _to_thread(task_store.upcoming):
+            return await handle_schedule("list_tasks", text)
+    if intent == "create_reminder" and sys.platform != "darwin":
+        return "Please include a time, like remind me to stretch in ten minutes."
+    if intent in ACTION_INTENTS and sys.platform != "darwin":
+        return "Desktop actions are available only on macOS."
     context = ""
     if intent not in ACTION_INTENTS:
         context = await _to_thread(context_string, text)
@@ -562,38 +567,30 @@ async def process_intent(text: str, emit: Emit | None = None) -> str | PendingAc
     tier = _route_tier(intent)
 
     try:
+        if intent in {"quit_app", "lock_screen", "sleep", "set_clipboard",
+                      "create_note", "create_reminder", "read_email", "get_clipboard",
+                      "search_contacts", "search_notes"}:
+            return PendingAction(
+                intent=intent, action=intent, description=f"Confirm {intent.replace('_', ' ')}? {text}",
+                execute=lambda: handle_action_intent(intent, text),
+            )
         if tier == "action":
             response = await handle_action_intent(intent, text)
         elif tier == "cloud" and _has_gemini:
             response = await _cloud_or_fallback(text, context, emit)
         elif intent == "capabilities":
             response = (
-                "I can help you with many things! Here's what I can do:\n"
-                "• Open and close applications\n"
-                "• Check your calendar and create events\n"
-                "• Read email (sending requires confirmation)\n"
-                "• Create, search, and list notes\n"
-                "• Check reminders and create new ones\n"
-                "• Search your contacts\n"
-                "• Check system status (battery, Wi-Fi, disk space, uptime)\n"
-                "• Control volume and brightness\n"
-                "• Lock your screen or put it to sleep\n"
-                "• Take screenshots\n"
-                "• Play songs on YouTube\n"
-                "• Send WhatsApp messages (with confirmation)\n"
-                "• Search files on your Mac\n"
-                "• Run allowlisted terminal commands (with confirmation)\n"
-                "• Answer questions and have conversations\n"
-                "Just tell me what you need!"
+                "Say Hey Cipher, then ask a question, set a timer, list my tasks, "
+                "or say remind me to stretch every day at 10 AM. "
+                "Try run command uptime. For an approval, say confirm and the number I give you, or cancel."
             )
+            if sys.platform == "darwin":
+                response += " I can also open apps, take notes, schedule meetings, check email and run enabled Apple shortcuts."
         elif intent == "identity":
             response = (
-                "I'm CIPHER, your personal AI assistant for macOS. "
-                "I can help you with apps, email, calendar, notes, reminders, "
-                "system control, YouTube, WhatsApp, and more. What would you like me to do?"
+                "I'm Cipher, your voice assistant. I can manage tasks, open apps and answer questions. "
+                "Say Hey Cipher, list my commands, to hear your enabled commands."
             )
-        elif intent in SIMPLE_INTENTS:
-            response = await _local_or_fallback(text, context, emit)
         else:
             response = await _local_or_fallback(text, context, emit)
     except InterruptedStream:
@@ -662,6 +659,7 @@ async def _local_or_fallback(text: str, context: str, emit: Emit | None = None) 
 
 
 ACTION_INTENTS = {
+    "schedule_task", "list_tasks", "cancel_task", "apple_reminder",
     "date_time", "battery_status", "wifi_status", "system_info", "uptime", "disk_status",
     "open_app", "quit_app", "get_active_app",
     "lock_screen", "sleep", "screenshot", "show_desktop",
@@ -674,5 +672,5 @@ ACTION_INTENTS = {
     "get_reminders", "create_reminder",
     "search_contacts",
     "find_files", "empty_trash",
-    "play_youtube", "send_whatsapp",
+    "play_youtube", "send_whatsapp", "browse", "command_help",
 }

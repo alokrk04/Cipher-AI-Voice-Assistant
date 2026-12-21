@@ -12,6 +12,7 @@ from services.memory_management import init_db, recent_entries
 from services.system_actions import get_active_app, get_system_info
 from services.system_info import battery_status, wifi_status
 from services.task_planning import close_http_client
+from services.task_store import init_tasks
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,7 @@ async def _safe(awaitable: Awaitable[Any], fallback: Any) -> Any:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    init_tasks()
     yield
     await close_http_client()
 

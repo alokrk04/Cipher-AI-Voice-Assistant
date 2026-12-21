@@ -1,5 +1,7 @@
+from datetime import datetime
+
 from .applescript_bridge import run_applescript
-from .applescript_utils import applescript_quote
+from .applescript_utils import applescript_quote, local_date
 
 _RECORD_SEPARATOR = "\x1e"
 _FIELD_SEPARATOR = "\x1f"
@@ -41,16 +43,14 @@ def fetch_today_events() -> list[dict]:
     return _parse_events(run_applescript(script))
 
 
-def create_event(title: str, start_date: str = "", duration_minutes: int = 60) -> str:
-    if start_date:
-        start_line = f"set startDate to date {applescript_quote(start_date)}"
-    else:
-        start_line = "set startDate to (current date)"
+def create_event(title: str, start: datetime, duration_minutes: int = 60) -> str:
+    # Avoid locale-dependent AppleScript parsing of spoken dates.
     script = f"""
+    {local_date(start)}
+    set endDate to startDate + ({int(duration_minutes)} * minutes)
     tell application "Calendar"
-        {start_line}
-        set endDate to startDate + ({int(duration_minutes)} * minutes)
-        tell calendar 1
+        set targetCalendar to first calendar whose writable is true
+        tell targetCalendar
             make new event with properties {{summary:{applescript_quote(title)}, start date:startDate, end date:endDate}}
         end tell
     end tell

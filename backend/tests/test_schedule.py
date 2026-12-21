@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from services import calendar_access, system_info, task_planning, task_store
+from services import calendar_access, system_info, task_planning, task_store, voice_tasks
 from services.action_policy import PendingAction
 from services.schedule_time import Schedule, parse_schedule
 
@@ -84,3 +84,55 @@ def test_repeat_skips_missed_alerts_without_replaying(tasks, days, expected):
     for _ in range(2):
         tasks.acknowledge(row_id, due, int((NOW + timedelta(days=16)).timestamp()))
     assert datetime.fromtimestamp(tasks.upcoming()[0]["due"]) == NOW + timedelta(days=expected)
+
+
+def test_dictated_task_stays_data_and_cancel_is_confirmed(tasks, monkeypatch):
+    monkeypatch.setattr(task_planning, "prepare_command", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(task_planning, "store_entry", Mock(side_effect=AssertionError))
+    result = asyncio.run(task_planning.process_intent("In ten minutes, remind me to run command date."))
+    assert "Task 1" in result
+    assert "run command date" in asyncio.run(task_planning.process_intent("list my tasks"))
+    cancel = asyncio.run(task_planning.process_intent("cancel task number one"))
+    assert isinstance(cancel, PendingAction)
+    assert tasks.upcoming()[0]["due"] > time.time()
+    assert "Cancelled" in asyncio.run(task_planning.execute_pending_action(cancel))
+    assert not tasks.upcoming()
+
+
+def test_no_ambiguous_cancellation(tasks):
+    tasks.add(Schedule("Lunch", 100))
+    tasks.add(Schedule("Lunch", 110))
+    assert "single task" in asyncio.run(task_planning.process_intent("cancel task Lunch"))
+    assert len(tasks.upcoming()) == 2
+
+
+@pytest.mark.parametrize(("words", "callee", "title"), [
+    ("Add an Apple reminder to read tomorrow at 8 am", "reminder", "read"),
+    ("Schedule an event called Review tomorrow at 8 am for 30 minutes", "event", "Review"),
+])
+def test_apple_actions_are_deferred_and_dated(monkeypatch, words, callee, title):
+    monkeypatch.setattr(voice_tasks, "sys", SimpleNamespace(platform="darwin"))
+    mock = Mock()
+    monkeypatch.setattr(system_info, "create_reminder", mock)
+    monkeypatch.setattr(calendar_access, "create_event", mock)
+    action = asyncio.run(task_planning.process_intent(words))
+    assert isinstance(action, PendingAction)
+    assert "8:00 AM" in action.description
+    mock.assert_not_called()
+    assert "Added" in asyncio.run(task_planning.execute_pending_action(action))
+    args = mock.call_args.args
+    assert args[0] == title
+    assert args[1].date() == (datetime.now() + timedelta(days=1)).date()
+    if callee == "event":
+        assert args[2] == 30
+
+
+def test_apple_scripts_use_local_components_and_escape_user_content(monkeypatch):
+    monkeypatch.setattr(system_info, "_osascript", lambda script: script)
+    monkeypatch.setattr(calendar_access, "run_applescript", lambda script: script)
+    for create in (system_info.create_reminder, calendar_access.create_event):
+        script = create('Read "the book"', NOW)
+        assert 'Read \\"the book\\"' in script
+        assert "set time of startDate to 45000" in script
+        assert "set day of startDate to 21" in script
+        assert "remind me date:startDate" in script or "start date:startDate" in script

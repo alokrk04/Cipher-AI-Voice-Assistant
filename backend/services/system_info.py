@@ -1,8 +1,9 @@
+from datetime import datetime
 import re
 import shutil
 import subprocess
 
-from services.applescript_utils import applescript_quote
+from services.applescript_utils import applescript_quote, local_date
 
 _RECORD_SEPARATOR = "\x1e"
 _FIELD_SEPARATOR = "\x1f"
@@ -255,12 +256,12 @@ def get_reminders() -> list[dict]:
     return items
 
 
-def create_reminder(title: str, list_name: str = "Reminders") -> str:
+def create_reminder(title: str, due: datetime | None = None) -> str:
+    timing = ", due date:startDate, remind me date:startDate" if due else ""
     script = f"""
-    tell app "Reminders"
-        tell list {applescript_quote(list_name)}
-            make new reminder with properties {{name:{applescript_quote(title)}}}
-        end tell
+    {local_date(due) if due else ""}
+    tell application "Reminders"
+        make new reminder at end of reminders of default list with properties {{name:{applescript_quote(title)}{timing}}}
     end tell
     """
     return _osascript(script)

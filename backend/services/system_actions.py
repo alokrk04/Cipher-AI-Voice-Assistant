@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import os
 import platform
+import sys
 
 from services.action_policy import validate_terminal_command
 
@@ -9,8 +10,9 @@ from services.action_policy import validate_terminal_command
 async def _communicate(proc: asyncio.subprocess.Process, timeout: int) -> tuple[bytes, bytes]:
     try:
         return await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        if proc.returncode is None:
+            proc.kill()
         await proc.wait()
         raise
 
@@ -68,24 +70,6 @@ async def _run_exec(argv: list[str], timeout: int = 60) -> dict:
     }
 
 
-async def _run_terminal(cmd: str, timeout: int = 60) -> dict:
-    """Run a trusted, internally constructed shell command."""
-    proc = await asyncio.create_subprocess_exec(
-        "zsh", "-c", cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        stdout, stderr = await _communicate(proc, timeout=timeout)
-    except asyncio.TimeoutError:
-        return {"success": False, "stdout": "", "stderr": "Command timed out"}
-    return {
-        "success": proc.returncode == 0,
-        "stdout": stdout.decode(errors="replace").strip(),
-        "stderr": stderr.decode(errors="replace").strip(),
-    }
-
-
 async def _run_binary(*args: str, timeout: int = 15) -> str:
     proc = await asyncio.create_subprocess_exec(
         *args,
@@ -107,7 +91,22 @@ async def run_applescript(script: str) -> str:
 
 async def execute_terminal(command: str) -> dict:
     argv = validate_terminal_command(command)
-    return await _run_exec(argv)
+    if sys.platform == "win32":
+        if argv == ["date"]:
+            return {"success": True, "stdout": datetime.date.today().isoformat(), "stderr": ""}
+        if argv == ["uptime"]:
+            import ctypes
+
+            tick_count = ctypes.windll.kernel32.GetTickCount64
+            tick_count.restype = ctypes.c_ulonglong
+            elapsed = datetime.timedelta(seconds=tick_count() // 1000)
+            return {"success": True, "stdout": str(elapsed), "stderr": ""}
+        if argv != ["whoami"]:
+            raise ValueError("Unsupported Windows command")
+        return await _run_exec([os.path.join(os.environ["SystemRoot"], "System32", "whoami.exe")], timeout=10)
+    directory = "/bin" if argv[0] in {"date", "df"} else "/usr/bin"
+    argv[0] = os.path.join(directory, argv[0])
+    return await _run_exec(argv, timeout=10)
 
 
 async def open_app(app_name: str) -> str:
@@ -158,10 +157,10 @@ async def take_screenshot() -> str:
 
 async def get_system_info() -> dict:
     mem_result, load_result, uptime_result, disk_result = await asyncio.gather(
-        _run_binary("sysctl", "-n", "hw.memsize"),
-        _run_binary("sysctl", "-n", "vm.loadavg"),
-        _run_terminal("uptime"),
-        _run_terminal("df -h /"),
+        _run_binary("/usr/sbin/sysctl", "-n", "hw.memsize"),
+        _run_binary("/usr/sbin/sysctl", "-n", "vm.loadavg"),
+        _run_exec(["/usr/bin/uptime"], timeout=10),
+        _run_exec(["/bin/df", "-h", "/"], timeout=10),
     )
     mem_bytes = int(mem_result.strip()) if mem_result.strip().isdigit() else 0
 
@@ -174,7 +173,7 @@ async def get_system_info() -> dict:
 
     cpu = "?"
     try:
-        cpu_result = await _run_terminal("ps -A -o %cpu")
+        cpu_result = await _run_exec(["/bin/ps", "-A", "-o", "%cpu"], timeout=10)
         lines = cpu_result["stdout"].split("\n")[1:]
         vals = [float(line.strip()) for line in lines if line.strip().replace(".", "", 1).isdigit()]
         cpu = f"{sum(vals):.1f}% total" if vals else "?"
