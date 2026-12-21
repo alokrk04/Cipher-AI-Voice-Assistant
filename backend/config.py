@@ -7,6 +7,8 @@ env_path = Path(__file__).parent / ".env"
 load_dotenv(dotenv_path=env_path, override=False)
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
+CLOUD_ENABLED = os.getenv("CLOUD_ENABLED", "false").lower() == "true"
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434").rstrip("/")
 DATABASE_PATH = os.environ.get("DATABASE_PATH", "cipher_memory.db")
 

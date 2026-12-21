@@ -1,3 +1,4 @@
+import time
 import json
 import logging
 import re
@@ -10,7 +11,7 @@ from models import WSMessage
 from services.action_policy import PendingAction
 from services.task_planning import execute_pending_action, process_intent
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error")
 
 router = APIRouter()
 
@@ -51,8 +52,8 @@ def chunk_response(text: str, max_length: int = 120) -> list[str]:
     return [chunk for chunk in chunks if chunk]
 
 
-async def _send_response(websocket: WebSocket, response: str) -> None:
-    for chunk in chunk_response(response):
+async def _send_response(websocket: WebSocket, response: str, streamed: bool = False) -> None:
+    for chunk in ([] if streamed else chunk_response(response)):
         await websocket.send_json({
             "type": "fragment",
             "text": chunk,
@@ -69,7 +70,7 @@ async def _send_response(websocket: WebSocket, response: str) -> None:
 @router.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     origin = websocket.headers.get("origin")
-    if origin and origin not in CORS_ORIGINS:
+    if origin not in CORS_ORIGINS:
         await websocket.close(code=1008, reason="Origin not allowed")
         return
 
@@ -125,8 +126,18 @@ async def websocket_endpoint(websocket: WebSocket):
             pending = None
             await websocket.send_json({"type": "state", "state": "thinking"})
 
+            started = time.monotonic()
+            streamed = False
+
+            async def emit(phrase: str) -> None:
+                nonlocal streamed
+                await websocket.send_json({"type": "fragment", "text": phrase, "state": "speaking"})
+                if not streamed:
+                    logger.info("event=first_fragment elapsed_ms=%.1f", (time.monotonic()-started)*1000)
+                streamed = True
+
             try:
-                result = await process_intent(text)
+                result = await process_intent(text, emit)
             except Exception:
                 logger.exception("Unhandled intent processing error")
                 await websocket.send_json({"type": "error", "text": "Internal error. Please try again."})
@@ -144,7 +155,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 await websocket.send_json({"type": "state", "state": "idle"})
                 continue
 
-            await _send_response(websocket, result)
+            await _send_response(websocket, result, streamed)
 
     except WebSocketDisconnect:
         pass
