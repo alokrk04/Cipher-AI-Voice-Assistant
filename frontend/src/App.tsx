@@ -5,7 +5,7 @@ import { useAgenda, type Agenda } from "./hooks/useAgenda";
 import { useWebSocket } from "./hooks/useWebSocket";
 import { useSpeechRecognition } from "./hooks/useSpeechRecognition";
 import { useSpeechSynthesis } from "./hooks/useSpeechSynthesis";
-import { parseVoice, type VoiceMode } from "./voice";
+import { useWakeTone } from "./hooks/useWakeTone";
 import type { OrbState } from "./three/colors";
 
 type Entry = { role: "user" | "assistant" | "reminder"; text: string };
@@ -19,7 +19,7 @@ const clock = new Intl.DateTimeFormat(undefined, {
 export default function App() {
   const [active, setActive] = useState(false);
   const [voice, setVoice] = useState(false);
-  const [armed, setArmed] = useState(false);
+  const tone = useWakeTone(voice);
   const [waiting, setWaiting] = useState(false);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [notice, setNotice] = useState("");
@@ -86,7 +86,6 @@ export default function App() {
   useEffect(() => {
     if (ws.isConnected) return;
     stopSpeech();
-    setArmed(false);
     setConfirmation(null);
     setWaiting(false);
     setAgenda(null);
@@ -105,7 +104,6 @@ export default function App() {
     quietTurn.current = false;
     partial.current = "";
     stopSpeech();
-    setArmed(false);
     setNotice("");
     setWaiting(true);
     setConfirmation(null);
@@ -134,20 +132,14 @@ export default function App() {
   }, [confirmation, stopSpeech, ws.send]);
 
   const talking = speech.isSpeaking || speech.busy();
-  const mode: VoiceMode = !active || !voice || !ws.isConnected ? "off"
-    : talking ? (confirmation || armed ? "off" : "stop")
+  const channel = !active || !voice || !ws.isConnected ? "off"
+    : talking ? (confirmation ? "off" : "stop")
     : waiting ? "off"
-    : confirmation ? "approval"
-    : armed ? "command" : "wake";
+    : confirmation ? "approval" : "wake";
 
-  const recognition = useSpeechRecognition(mode, (raw) => {
-    if (speech.busy() && mode !== "stop") return;
-    const action = parseVoice(raw, mode, confirmation?.code);
+  const recognition = useSpeechRecognition(channel, (action) => {
+    if (speech.busy() && channel !== "stop") return;
     switch (action.type) {
-      case "wake":
-        setArmed(true);
-        say("I'm listening.");
-        break;
       case "command":
         submit(action.text);
         break;
@@ -155,15 +147,11 @@ export default function App() {
         quietTurn.current = true;
         stopSpeech();
         setVoice(false);
-        setArmed(false);
         if (confirmation) decide("cancel");
         break;
       case "cancel":
         if (confirmation) decide("cancel");
-        else {
-          setArmed(false);
-          say("Standing by.");
-        }
+        else say("Standing by.");
         break;
       case "stop":
         quietTurn.current = true;
@@ -176,13 +164,8 @@ export default function App() {
         say("Say confirm followed by " + confirmation?.code + ", or say cancel.");
         break;
     }
-  });
-
-  useEffect(() => {
-    if (mode !== "command") return;
-    const timer = window.setTimeout(() => setArmed(false), 12000);
-    return () => window.clearTimeout(timer);
-  }, [mode]);
+  }, tone.play, confirmation?.code);
+  const armed = channel === "wake" && recognition.addressed;
 
   const tasks = useAgenda(ws.isConnected, !waiting && !talking && !confirmation && !armed, agenda, ws.send, (text) => {
     append("reminder", text);
@@ -190,7 +173,10 @@ export default function App() {
   });
 
   function activate(handsFree: boolean) {
-    if (handsFree) speech.warmup();
+    if (handsFree) {
+      tone.prepare();
+      speech.warmup();
+    }
     setActive(true);
     setVoice(handsFree);
     ws.connect();
@@ -199,9 +185,9 @@ export default function App() {
   function toggleVoice() {
     if (voice) {
       setVoice(false);
-      setArmed(false);
       stopSpeech();
     } else {
+      tone.prepare();
       speech.warmup();
       setVoice(true);
       if (!ws.isConnected) ws.connect();
@@ -213,7 +199,7 @@ export default function App() {
   }, [entries, recognition.liveInterim]);
 
   const state: OrbState = talking ? "speaking" : waiting ? "thinking"
-    : recognition.isListening ? "listening" : "idle";
+    : armed ? "listening" : "idle";
   const status = !ws.isConnected ? "Connecting…"
     : talking ? "Speaking" : waiting ? "Working…"
     : !voice ? "Voice off" : recognition.error ? "Mic unavailable"
@@ -226,7 +212,7 @@ export default function App() {
       {!active ? (
         <main className="wake-overlay">
           <h1>Cipher</h1>
-          <p>Say “Hey Cipher” to start a task, run a command or ask a question.</p>
+          <p>Say “Hey Cipher” and keep talking. Try “Hey Cipher, open Calculator.”</p>
           {recognition.supported ? (
             <button onClick={() => activate(true)} className="wake-btn">Enable hands-free</button>
           ) : <p>Speech recognition is unavailable in this browser. Try Chrome or use the keyboard.</p>}
@@ -262,9 +248,9 @@ export default function App() {
               </div>
             ) : (
               <div className="guide">
-                <h2>{talking ? "Speaking" : waiting ? "One moment…" : armed ? "What do you need?" : voice ? "Hey Cipher…" : "What do you need?"}</h2>
+                <h2>{talking ? "Speaking" : waiting ? "One moment…" : armed ? "I’m listening" : voice ? "Hey Cipher…" : "What do you need?"}</h2>
                 {talking ? <button className="text-btn" onClick={() => { quietTurn.current = true; stopSpeech(); }}>Stop speech · Say “Hey Cipher, stop”</button>
-                  : armed ? <p>Say one request or “cancel”</p>
+                  : armed ? <p>Keep talking or say “cancel”</p>
                   : !waiting && <div className="examples">{EXAMPLES.map((example) => <span key={example}>{example}</span>)}</div>}
               </div>
             )}
