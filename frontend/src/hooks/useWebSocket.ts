@@ -1,4 +1,4 @@
-import { useRef, useCallback } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 type MessageHandler = (data: Record<string, unknown>) => void;
 
@@ -6,45 +6,94 @@ export function useWebSocket(onMessage: MessageHandler) {
   const ws = useRef<WebSocket | null>(null);
   const retries = useRef(0);
   const maxRetries = 10;
+  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const shouldReconnect = useRef(true);
+  const mounted = useRef(true);
+  const [isConnected, setIsConnected] = useState(false);
   const onMessageRef = useRef(onMessage);
   onMessageRef.current = onMessage;
 
+  const clearReconnectTimer = useCallback(() => {
+    if (reconnectTimer.current !== null) {
+      clearTimeout(reconnectTimer.current);
+      reconnectTimer.current = null;
+    }
+  }, []);
+
   const connect = useCallback(() => {
-    if (ws.current?.readyState === WebSocket.OPEN) return;
+    if (ws.current?.readyState === WebSocket.OPEN || ws.current?.readyState === WebSocket.CONNECTING) {
+      return;
+    }
+    if (!mounted.current) return;
+
+    shouldReconnect.current = true;
+    clearReconnectTimer();
 
     const protocol = location.protocol === "https:" ? "wss:" : "ws:";
     const socket = new WebSocket(`${protocol}//${location.host}/ws`);
 
     socket.onopen = () => {
+      if (ws.current !== socket) return;
       retries.current = 0;
+      setIsConnected(true);
     };
 
     socket.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
-        onMessageRef.current(data);
+        if (data && typeof data === "object") {
+          onMessageRef.current(data);
+        }
       } catch {
         // ignore malformed messages
       }
     };
 
+    socket.onerror = () => {
+      socket.close();
+    };
+
     socket.onclose = () => {
-      ws.current = null;
-      if (retries.current < maxRetries) {
-        const delay = Math.min(1000 * 2 ** retries.current, 30000);
-        retries.current++;
-        setTimeout(connect, delay);
+      if (ws.current === socket) {
+        ws.current = null;
+        setIsConnected(false);
       }
+      if (!mounted.current || !shouldReconnect.current) return;
+      if (retries.current >= maxRetries) return;
+
+      const delay = Math.min(1000 * 2 ** retries.current, 30000);
+      retries.current += 1;
+      reconnectTimer.current = setTimeout(connect, delay);
     };
 
     ws.current = socket;
-  }, []);
+  }, [clearReconnectTimer]);
 
   const send = useCallback((data: Record<string, unknown>) => {
-    if (ws.current?.readyState === WebSocket.OPEN) {
+    if (ws.current?.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
       ws.current.send(JSON.stringify(data));
+      return true;
+    } catch {
+      return false;
     }
   }, []);
 
-  return { send, connect };
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      shouldReconnect.current = false;
+      clearReconnectTimer();
+      if (ws.current) {
+        ws.current.onclose = null;
+        ws.current.close();
+        ws.current = null;
+      }
+    };
+  }, [clearReconnectTimer]);
+
+  return { send, connect, isConnected };
 }

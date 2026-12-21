@@ -103,9 +103,69 @@ canvas {
   text-transform: uppercase;
 }
 
-.mic-btn:hover {
+.mic-btn:hover:not(:disabled) {
   background: rgba(0, 212, 255, 0.15);
   box-shadow: 0 0 20px rgba(0, 212, 255, 0.3);
+}
+
+.mic-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+  border-color: rgba(0, 212, 255, 0.4);
+}
+
+.confirmation-panel {
+  pointer-events: auto;
+  width: min(80vw, 520px);
+  padding: 1rem 1.25rem;
+  border-radius: 16px;
+  background: rgba(40, 20, 10, 0.92);
+  border: 1px solid rgba(249, 115, 22, 0.45);
+  box-shadow: 0 0 24px rgba(249, 115, 22, 0.18);
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
+.confirmation-panel p {
+  margin-bottom: 0.9rem;
+}
+
+.confirmation-actions {
+  display: flex;
+  gap: 0.75rem;
+  justify-content: flex-end;
+}
+
+.confirm-btn,
+.cancel-btn {
+  padding: 0.55rem 1.25rem;
+  border-radius: 9999px;
+  font-family: inherit;
+  font-size: 0.85rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+  outline: none;
+}
+
+.confirm-btn {
+  border: 1px solid rgba(249, 115, 22, 0.8);
+  background: rgba(249, 115, 22, 0.2);
+  color: #ffd7b8;
+}
+
+.confirm-btn:hover {
+  background: rgba(249, 115, 22, 0.35);
+}
+
+.cancel-btn {
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: transparent;
+  color: var(--text);
+}
+
+.cancel-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
 }
 
 .transcript {
@@ -247,9 +307,14 @@ canvas {
   text-transform: uppercase;
 }
 
-.send-btn:hover {
+.send-btn:hover:not(:disabled) {
   background: rgba(0, 212, 255, 0.2);
   box-shadow: 0 0 15px rgba(0, 212, 255, 0.3);
+}
+
+.send-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .banner {
@@ -268,6 +333,25 @@ canvas {
   background: rgba(255, 180, 0, 0.15);
   color: #ffb800;
   border-bottom: 1px solid rgba(255, 180, 0, 0.2);
+}
+
+.banner.error {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fecaca;
+  border-bottom: 1px solid rgba(239, 68, 68, 0.35);
+}
+
+.banner-close {
+  position: absolute;
+  right: 1rem;
+  top: 50%;
+  transform: translateY(-50%);
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 1rem;
+  cursor: pointer;
 }
 
 @keyframes pulse-text {

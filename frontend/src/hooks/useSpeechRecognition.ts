@@ -1,12 +1,15 @@
-import { useRef, useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 interface SpeechRecognitionHook {
   isListening: boolean;
   transcript: string;
   liveInterim: string;
   lastTranscript: string;
+  supported: boolean;
+  error: string | null;
   start: () => void;
   stop: () => void;
+  cancel: () => void;
   clearTranscript: () => void;
 }
 
@@ -19,11 +22,17 @@ export function useSpeechRecognition(
   const [transcript, setTranscript] = useState("");
   const [liveInterim, setLiveInterim] = useState("");
   const [lastTranscript, setLastTranscript] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [supported] = useState(
+    () => !!(window.SpeechRecognition || window.webkitSpeechRecognition)
+  );
   const recognition = useRef<SpeechRecognition | null>(null);
   const silenceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const finalBuf = useRef("");
   const interimBuf = useRef("");
   const lastSentRef = useRef("");
+  const wantedListening = useRef(false);
+  const suppressFlush = useRef(false);
   const onResultRef = useRef(onResult);
   onResultRef.current = onResult;
 
@@ -67,72 +76,138 @@ export function useSpeechRecognition(
   }, [clearSilenceTimer, flush]);
 
   useEffect(() => {
-    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SR) {
-      console.warn("SpeechRecognition not available");
-      return;
-    }
-    const inst = new SR();
-    inst.continuous = true;
-    inst.interimResults = true;
-    inst.lang = "en-US";
+    if (!supported) return;
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Recognition) return;
 
-    inst.onresult = (e: SpeechRecognitionEvent) => {
+    const instance = new Recognition();
+    instance.continuous = true;
+    instance.interimResults = true;
+    instance.lang = "en-US";
+
+    instance.onstart = () => {
+      if (!wantedListening.current) {
+        instance.stop();
+        return;
+      }
+      setIsListening(true);
+    };
+
+    instance.onresult = (event: SpeechRecognitionEvent) => {
       let newInterim = "";
-      for (let i = e.resultIndex; i < e.results.length; i++) {
-        const r = e.results[i];
-        if (r.isFinal) {
-          finalBuf.current += r[0].transcript;
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const result = event.results[i];
+        if (result.isFinal) {
+          finalBuf.current += result[0].transcript;
         } else {
-          newInterim += r[0].transcript;
+          newInterim += result[0].transcript;
         }
       }
-      if (newInterim) {
-        interimBuf.current = newInterim;
-        setLiveInterim(newInterim);
-      } else {
-        setLiveInterim("");
-      }
-      setTranscript(finalBuf.current + interimBuf.current);
+      interimBuf.current = newInterim;
+      setLiveInterim(newInterim);
+      setTranscript(finalBuf.current + newInterim);
       resetSilenceTimer();
     };
 
-    inst.onend = () => {
+    instance.onerror = (event: { error: string }) => {
+      if (event.error !== "no-speech" && event.error !== "aborted") {
+        console.warn("SpeechRecognition error:", event.error);
+      }
+      if (["not-allowed", "service-not-allowed", "audio-capture"].includes(event.error)) {
+        setError(event.error);
+      }
+      wantedListening.current = false;
       setIsListening(false);
+      clearSilenceTimer();
+    };
+
+    instance.onend = () => {
+      wantedListening.current = false;
+      setIsListening(false);
+      if (suppressFlush.current) {
+        suppressFlush.current = false;
+        return;
+      }
       flush();
     };
 
-    recognition.current = inst;
-  }, [resetSilenceTimer, flush]);
+    recognition.current = instance;
+
+    return () => {
+      instance.onstart = null;
+      instance.onresult = null;
+      instance.onerror = null;
+      instance.onend = null;
+      try {
+        instance.abort();
+      } catch {
+        // already stopped
+      }
+      recognition.current = null;
+      clearSilenceTimer();
+    };
+  }, [supported, resetSilenceTimer, clearSilenceTimer, flush]);
 
   const start = useCallback(() => {
-    if (recognition.current && !isListening) {
-      finalBuf.current = "";
-      interimBuf.current = "";
-      lastSentRef.current = "";
-      setTranscript("");
-      setLiveInterim("");
-      try {
-        recognition.current.start();
-        setIsListening(true);
-      } catch (e) {
-        console.warn("SpeechRecognition start failed:", e);
-      }
+    if (!supported || !recognition.current || wantedListening.current) return;
+    setError(null);
+    wantedListening.current = true;
+    suppressFlush.current = false;
+    finalBuf.current = "";
+    interimBuf.current = "";
+    lastSentRef.current = "";
+    setTranscript("");
+    setLiveInterim("");
+    try {
+      recognition.current.start();
+    } catch (error) {
+      wantedListening.current = false;
+      console.warn("SpeechRecognition start failed:", error);
     }
-  }, [isListening]);
+  }, [supported]);
 
   const stop = useCallback(() => {
+    wantedListening.current = false;
     clearSilenceTimer();
-    if (recognition.current && isListening) {
+    if (recognition.current) {
       try {
         recognition.current.stop();
-      } catch (e) {
-        console.warn("SpeechRecognition stop failed:", e);
+      } catch (error) {
+        console.warn("SpeechRecognition stop failed:", error);
       }
-      setIsListening(false);
     }
+    setIsListening(false);
     flush();
-  }, [isListening, clearSilenceTimer, flush]);
+  }, [clearSilenceTimer, flush]);
 
-  return { isListening, transcript, liveInterim, lastTranscript, start, stop, clearTranscript };
+  const cancel = useCallback(() => {
+    wantedListening.current = false;
+    suppressFlush.current = true;
+    clearSilenceTimer();
+    finalBuf.current = "";
+    interimBuf.current = "";
+    setTranscript("");
+    setLiveInterim("");
+    if (recognition.current) {
+      try {
+        recognition.current.abort();
+      } catch (error) {
+        console.warn("SpeechRecognition abort failed:", error);
+      }
+    }
+    setIsListening(false);
+  }, [clearSilenceTimer]);
+
+  return {
+    isListening,
+    transcript,
+    liveInterim,
+    lastTranscript,
+    supported,
+    error,
+    start,
+    stop,
+    cancel,
+    clearTranscript,
+  };
 }

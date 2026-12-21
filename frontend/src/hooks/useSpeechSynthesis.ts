@@ -3,87 +3,133 @@ import { useCallback, useEffect, useRef, useState } from "react";
 export function useSpeechSynthesis(onDone?: () => void) {
   const queue = useRef<string[]>([]);
   const speaking = useRef(false);
+  const startScheduled = useRef(false);
+  const generation = useRef(0);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [supported] = useState(() => !!window.speechSynthesis);
-  const dequeueRef = useRef<() => void>(() => {});
+  const dequeueRef = useRef<(gen: number) => void>(() => {});
   const onDoneRef = useRef(onDone);
   onDoneRef.current = onDone;
   const voiceRef = useRef<SpeechSynthesisVoice | null>(null);
 
-  const dequeue = useCallback(() => {
+  const dequeue = useCallback((gen: number) => {
+    if (gen !== generation.current) return;
+
     if (queue.current.length === 0) {
       speaking.current = false;
+      startScheduled.current = false;
       setIsSpeaking(false);
       onDoneRef.current?.();
       return;
     }
+
     speaking.current = true;
+    startScheduled.current = false;
     setIsSpeaking(true);
-    const text = queue.current.shift()!;
-    const u = new SpeechSynthesisUtterance(text);
-    u.rate = 1.0;
-    u.pitch = 0.9;
-    u.volume = 1;
-    if (voiceRef.current) u.voice = voiceRef.current;
-    u.onend = () => dequeueRef.current();
-    u.onerror = (e) => {
-      if (e.error !== "canceled") {
-        console.warn("speechSynthesis error:", e.error);
-        dequeueRef.current();
-      }
+
+    const text = queue.current.shift();
+    if (!text) {
+      dequeueRef.current(gen);
+      return;
+    }
+
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.rate = 1.0;
+    utterance.pitch = 0.9;
+    utterance.volume = 1;
+    if (voiceRef.current) utterance.voice = voiceRef.current;
+
+    utterance.onend = () => {
+      if (gen === generation.current) dequeueRef.current(gen);
     };
-    window.speechSynthesis.speak(u);
+    utterance.onerror = (event) => {
+      if (gen !== generation.current) return;
+      if (event.error !== "canceled" && event.error !== "interrupted") {
+        console.warn("speechSynthesis error:", event.error);
+      }
+      dequeueRef.current(gen);
+    };
+
+    try {
+      window.speechSynthesis.resume();
+      window.speechSynthesis.speak(utterance);
+    } catch (error) {
+      console.warn("speechSynthesis speak failed:", error);
+      dequeueRef.current(gen);
+    }
   }, []);
 
   dequeueRef.current = dequeue;
+
+  const scheduleStart = useCallback(() => {
+    if (startScheduled.current || speaking.current) return;
+    startScheduled.current = true;
+    const gen = generation.current;
+    setTimeout(() => {
+      if (gen === generation.current) {
+        dequeueRef.current(gen);
+      }
+    }, 50);
+  }, []);
 
   useEffect(() => {
     if (!supported) return;
     const load = () => {
       const voices = window.speechSynthesis.getVoices();
       const preferred = voices.find(
-        (v) => v.lang.startsWith("en") && (v.name.includes("Google") || v.name.includes("Premium") || v.name.includes("Samantha") || v.name.includes("Daniel"))
+        (voice) =>
+          voice.lang.startsWith("en") &&
+          (voice.name.includes("Google") ||
+            voice.name.includes("Premium") ||
+            voice.name.includes("Samantha") ||
+            voice.name.includes("Daniel"))
       );
-      const en = voices.find((v) => v.lang.startsWith("en"));
-      voiceRef.current = preferred || en || null;
+      const english = voices.find((voice) => voice.lang.startsWith("en"));
+      voiceRef.current = preferred || english || null;
     };
     load();
     window.speechSynthesis.onvoiceschanged = load;
     return () => {
+      window.speechSynthesis.onvoiceschanged = null;
       window.speechSynthesis.cancel();
     };
   }, [supported]);
 
   const speak = useCallback((text: string) => {
+    if (!supported) return;
+    generation.current += 1;
     window.speechSynthesis.cancel();
-    queue.current = [];
+    queue.current = [text];
     speaking.current = false;
-    queue.current.push(text);
-    setTimeout(() => dequeue(), 50);
-  }, [dequeue]);
+    startScheduled.current = false;
+    setIsSpeaking(false);
+    scheduleStart();
+  }, [scheduleStart, supported]);
 
   const enqueue = useCallback((fragment: string) => {
+    if (!supported || !fragment.trim()) return;
     queue.current.push(fragment);
-    if (!speaking.current) {
-      setTimeout(() => dequeue(), 50);
-    }
-  }, [dequeue]);
+    scheduleStart();
+  }, [scheduleStart, supported]);
 
   const warmup = useCallback(() => {
     if (!supported) return;
     try {
-      const u = new SpeechSynthesisUtterance(" ");
-      u.volume = 0;
-      window.speechSynthesis.speak(u);
+      const utterance = new SpeechSynthesisUtterance(" ");
+      utterance.volume = 0;
+      window.speechSynthesis.speak(utterance);
     } catch {
+      // warmup is best-effort
     }
   }, [supported]);
 
   const stop = useCallback(() => {
-    window.speechSynthesis.cancel();
+    generation.current += 1;
     queue.current = [];
     speaking.current = false;
+    startScheduled.current = false;
     setIsSpeaking(false);
+    window.speechSynthesis.cancel();
   }, []);
 
   return { speak, enqueue, stop, warmup, isSpeaking, supported };
