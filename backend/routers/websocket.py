@@ -1,3 +1,4 @@
+import asyncio
 import time
 import json
 import logging
@@ -6,7 +7,8 @@ import re
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
-from config import CORS_ORIGINS, MAX_MESSAGE_LENGTH
+from config import CONFIRMATION_TTL_SECONDS, CORS_ORIGINS, MAX_MESSAGE_LENGTH
+from services import task_store
 from models import WSMessage
 from services.action_policy import PendingAction
 from services.task_planning import execute_pending_action, process_intent
@@ -93,6 +95,19 @@ async def websocket_endpoint(websocket: WebSocket):
                 await websocket.send_json({"type": "error", "text": "Invalid message format."})
                 continue
 
+            # Agenda updates do not start a new turn or invalidate a pending decision.
+            if message.type in ("task_sync", "task_ack"):
+                try:
+                    if message.type == "task_sync":
+                        rows = await asyncio.to_thread(task_store.upcoming)
+                        await websocket.send_json({"type": "tasks", "items": rows, "now": time.time()})
+                    elif message.task_id and message.due:
+                        await asyncio.to_thread(task_store.acknowledge, message.task_id, message.due, time.time())
+                except Exception:
+                    logger.exception("Task sync failed")
+                    await websocket.send_json({"type": "tasks_error"})
+                continue
+
             if message.type == "cancel":
                 if pending is not None and message.id == pending.id:
                     pending = None
@@ -100,7 +115,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 await websocket.send_json({"type": "state", "state": "idle"})
                 continue
 
-            if message.type == "confirm":
+            if message.type in ("confirm", "voice_confirm"):
                 if pending is None or message.id != pending.id:
                     await websocket.send_json({"type": "error", "text": "No matching action to confirm."})
                     continue
@@ -108,6 +123,10 @@ async def websocket_endpoint(websocket: WebSocket):
                     pending = None
                     await websocket.send_json({"type": "error", "text": "That confirmation expired."})
                     await websocket.send_json({"type": "state", "state": "idle"})
+                    continue
+                if message.type == "voice_confirm" and message.code != pending.voice_code:
+                    pending = None
+                    await websocket.send_json({"type": "error", "text": "Code mismatch. Action cancelled."})
                     continue
                 action = pending
                 pending = None
@@ -150,6 +169,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     "type": "confirmation",
                     "id": result.id,
                     "action": result.action,
+                    "code": result.voice_code,
+                    "expires_in": CONFIRMATION_TTL_SECONDS,
                     "text": result.description,
                 })
                 await websocket.send_json({"type": "state", "state": "idle"})
